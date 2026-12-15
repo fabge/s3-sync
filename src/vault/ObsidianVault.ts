@@ -112,20 +112,30 @@ export function createObsidianVault(app: App): VaultLike {
 				? adapter.readBinary(file.path)
 				: vault.readBinary(asTFile(file)),
 
-		modifyBinary: async (file: VaultFile, data: ArrayBuffer): Promise<void> => {
+		modifyBinary: async (file: VaultFile, data: ArrayBuffer): Promise<VaultFile> => {
 			if (isHiddenPath(file.path)) {
 				await adapter.writeBinary(file.path, data);
-				return;
+				const stat = await adapter.stat(file.path);
+				if (!stat || stat.type !== 'file') {
+					throw new Error(`Written hidden file not found: ${file.path}`);
+				}
+				return toVaultFile(file.path, stat);
 			}
-			await vault.modifyBinary(asTFile(file), data);
+			const tFile = asTFile(file);
+			await vault.modifyBinary(tFile, data);
+			return tFile;
 		},
 
-		createBinary: async (path: string, data: ArrayBuffer): Promise<void> => {
+		createBinary: async (path: string, data: ArrayBuffer): Promise<VaultFile> => {
 			if (isHiddenPath(path)) {
 				await adapter.writeBinary(path, data);
-				return;
+				const stat = await adapter.stat(path);
+				if (!stat || stat.type !== 'file') {
+					throw new Error(`Created hidden file not found: ${path}`);
+				}
+				return toVaultFile(path, stat);
 			}
-			await vault.createBinary(path, data);
+			return await vault.createBinary(path, data);
 		},
 
 		createFolder: async (path: string): Promise<VaultFolder> => {

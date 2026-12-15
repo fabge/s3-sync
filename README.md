@@ -143,6 +143,7 @@ Files are stored directly at the bucket root as normal S3 objects. The plugin wr
 ## Commands
 
 - **Sync now**
+- **Show conflicts**
 - **Open settings**
 
 ## FAQ

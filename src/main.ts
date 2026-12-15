@@ -1,5 +1,5 @@
-import { Notice, Plugin } from 'obsidian';
-import { cloneSettings, DEFAULT_SETTINGS, S3SyncSettings, SyncResult } from './types';
+import { Notice, Platform, Plugin } from 'obsidian';
+import { cloneSettings, DEFAULT_SETTINGS, S3SyncSettings, SyncProgress, SyncResult } from './types';
 import { S3SyncSettingTab } from './settings';
 import { StatusBar } from './statusbar';
 import { S3Provider } from './storage/S3Provider';
@@ -7,8 +7,9 @@ import { SyncJournal } from './sync/SyncJournal';
 import { createObsidianVault } from './vault/ObsidianVault';
 import { validateHiddenPatterns } from './vault/hiddenPaths';
 import { SyncEngine } from './sync/SyncEngine';
-import { SyncScheduler } from './sync/SyncScheduler';
+import { SyncScheduler, SyncTriggerSource } from './sync/SyncScheduler';
 import { SyncConflictModal } from './sync/SyncConflictModal';
+import { generateUuid } from './utils/sha256';
 
 interface PersistedPluginData extends Partial<S3SyncSettings> {
 	journalId?: unknown;
@@ -28,12 +29,18 @@ function toPatternList(value: unknown): { patterns: string[]; discarded: number 
 	return { patterns, discarded: value.length - patterns.length };
 }
 
+function formatProgressMessage(progress: SyncProgress): string {
+	const verb = progress.phase === 'scanning' ? 'Scanning' : 'Syncing';
+	return `${verb} ${progress.completed}/${progress.total}…`;
+}
+
 export default class S3SyncPlugin extends Plugin {
 	settings!: S3SyncSettings;
 
 	private journalId = '';
 	private s3Provider: S3Provider | null = null;
 	private statusBar: StatusBar | null = null;
+	private progressNotice: Notice | null = null;
 	private conflictModal: SyncConflictModal | null = null;
 	private lastConflicts: string[] = [];
 	private syncJournal: SyncJournal | null = null;
@@ -47,17 +54,20 @@ export default class S3SyncPlugin extends Plugin {
 		this.conflictModal = new SyncConflictModal(this.app, () => {
 			void this.triggerManualSync();
 		});
-		this.statusBar = new StatusBar(this, () => {
-			if (this.lastConflicts.length > 0) {
-				this.conflictModal?.openFor(this.lastConflicts);
-				return;
-			}
-			void this.triggerManualSync();
-		});
-		this.statusBar.init();
+		if (!Platform.isMobile) {
+			this.statusBar = new StatusBar(this, () => {
+				if (this.lastConflicts.length > 0) {
+					this.conflictModal?.openFor(this.lastConflicts);
+					return;
+				}
+				void this.triggerManualSync();
+			});
+			this.statusBar.init();
+		}
 
 		this.syncJournal = new SyncJournal(this.journalId);
 		await this.syncJournal.initialize();
+		this.lastConflicts = (await this.syncJournal.getAllConflicts()).map((c) => c.path);
 
 		this.syncEngine = new SyncEngine(
 			createObsidianVault(this.app),
@@ -66,37 +76,47 @@ export default class S3SyncPlugin extends Plugin {
 			this.settings,
 		);
 
-		this.syncScheduler = new SyncScheduler(this, this.syncEngine, this.settings);
+		this.syncScheduler = new SyncScheduler(this.syncEngine, this.settings);
 		this.syncScheduler.setCallbacks({
-			onSyncStart: () => {
+			onSyncStart: (source) => {
 				this.statusBar?.updateSyncState({
 					status: 'syncing',
 					lastError: null,
 					progress: null,
 				});
+				if (Platform.isMobile && source === 'manual') {
+					this.dismissProgressNotice();
+					this.progressNotice = new Notice('Scanning vault…', 0);
+				}
 			},
 			onSyncProgress: (progress) => {
 				this.statusBar?.updateSyncState({ progress });
+				if (this.progressNotice) {
+					this.progressNotice.setMessage(formatProgressMessage(progress));
+				}
 			},
-			onSyncComplete: (result) => {
-				this.lastConflicts = result.conflicts;
+			onSyncComplete: (result, source) => {
+				this.dismissProgressNotice();
+				const abortedBeforeExecution = result.errors.some((error) => !error.recoverable);
+				if (!abortedBeforeExecution) {
+					this.lastConflicts = result.conflicts;
+				}
 				const status = result.errors.length > 0
 					? 'error'
-					: result.conflicts.length > 0
+					: this.lastConflicts.length > 0
 						? 'conflicts'
 						: 'synced';
 
 				this.statusBar?.updateSyncState({
 					status,
 					lastSyncTime: result.completedAt,
-					conflictCount: result.conflicts.length,
+					conflictCount: this.lastConflicts.length,
 					lastError: result.errors[0]?.message ?? null,
 					progress: null,
 				});
 
-				const nonRecoverableError = result.errors.find((error) => !error.recoverable);
-				if (nonRecoverableError) {
-					new Notice(nonRecoverableError.message, 15_000);
+				if (source === 'auto') {
+					this.notifyAutoSyncOutcome(result);
 				}
 			},
 		});
@@ -113,6 +133,20 @@ export default class S3SyncPlugin extends Plugin {
 			callback: async () => this.triggerManualSync(),
 		});
 		this.addCommand({
+			id: 'show-conflicts',
+			name: 'Show conflicts',
+			callback: async () => {
+				if (this.syncJournal) {
+					this.lastConflicts = (await this.syncJournal.getAllConflicts()).map((c) => c.path);
+				}
+				if (this.lastConflicts.length === 0) {
+					new Notice('No unresolved S3 sync conflicts.');
+					return;
+				}
+				this.conflictModal?.openFor(this.lastConflicts);
+			},
+		});
+		this.addCommand({
 			id: 'open-settings',
 			name: 'Open settings',
 			callback: () => {
@@ -125,13 +159,14 @@ export default class S3SyncPlugin extends Plugin {
 
 		this.app.workspace.onLayoutReady(() => {
 			if (this.settings.syncEnabled && this.settings.syncOnStartup) {
-				void this.triggerSyncWithNotices();
+				void this.triggerSyncWithNotices('manual');
 			}
 		});
 	}
 
 	onunload(): void {
 		this.stopSyncServices();
+		this.dismissProgressNotice();
 
 		this.syncJournal?.close();
 		this.syncJournal = null;
@@ -164,7 +199,7 @@ export default class S3SyncPlugin extends Plugin {
 		// Assigned before anything can persist: persistSettings() writes
 		// journalId, so saving while it is still '' would orphan the journal
 		// and silently discard every sync baseline on the next launch.
-		this.journalId = existingJournalId ?? crypto.randomUUID();
+		this.journalId = existingJournalId ?? generateUuid();
 
 		const { accepted, rejected } = validateHiddenPatterns(
 			this.settings.includeHiddenPaths,
@@ -213,6 +248,11 @@ export default class S3SyncPlugin extends Plugin {
 		this.restartSyncServices();
 	}
 
+	private dismissProgressNotice(): void {
+		this.progressNotice?.hide();
+		this.progressNotice = null;
+	}
+
 	private updateStatusBarFromSettings(): void {
 		if (!this.statusBar) {
 			return;
@@ -252,9 +292,8 @@ export default class S3SyncPlugin extends Plugin {
 		this.startSyncServices();
 	}
 
-	private async triggerSyncWithNotices(): Promise<void> {
-		new Notice('Starting sync...');
-		const result = await this.syncScheduler?.triggerSync();
+	private async triggerSyncWithNotices(source: SyncTriggerSource): Promise<void> {
+		const result = await this.syncScheduler?.triggerSync(source);
 		if (!result) {
 			new Notice('Sync did not run.');
 			return;
@@ -263,14 +302,35 @@ export default class S3SyncPlugin extends Plugin {
 		this.showSyncResultNotice(result);
 	}
 
-	private showSyncResultNotice(result: SyncResult): void {
+	private notifyAutoSyncOutcome(result: SyncResult): void {
+		const nonRecoverable = result.errors.find((error) => !error.recoverable);
+		if (nonRecoverable) {
+			new Notice(`S3 Sync: ${nonRecoverable.message}`, 15_000);
+			return;
+		}
 		if (result.errors[0]) {
-			new Notice(`Sync completed with errors: ${result.errors[0].message}`);
+			new Notice(`S3 Sync error: ${result.errors[0].message}`, 8_000);
+			return;
+		}
+		if (result.conflicts.length > 0) {
+			new Notice(`S3 Sync: ${result.conflicts.length} conflict(s). Run "Show conflicts" to review.`, 8_000);
+		}
+	}
+
+	private showSyncResultNotice(result: SyncResult): void {
+		const nonRecoverable = result.errors.find((error) => !error.recoverable);
+		if (nonRecoverable) {
+			new Notice(`S3 Sync failed: ${nonRecoverable.message}`, 15_000);
+			return;
+		}
+
+		if (result.errors[0]) {
+			new Notice(`Sync completed with errors: ${result.errors[0].message}`, 8_000);
 			return;
 		}
 
 		if (result.conflicts.length > 0) {
-			new Notice(`Sync completed with ${result.conflicts.length} conflict(s)`);
+			new Notice(`Sync completed with ${result.conflicts.length} conflict(s). Run "Show conflicts" to review.`, 8_000);
 			return;
 		}
 
@@ -278,6 +338,11 @@ export default class S3SyncPlugin extends Plugin {
 			result.filesUploaded
 			+ result.filesDownloaded
 			+ result.filesDeleted;
+
+		if (filesSynced === 0) {
+			new Notice('Sync completed: vault is up to date.');
+			return;
+		}
 
 		new Notice(
 			`Sync completed: ${filesSynced} file(s) changed — ${result.filesUploaded} uploaded, ${result.filesDownloaded} downloaded, ${result.filesDeleted} deleted`,
@@ -301,11 +366,11 @@ export default class S3SyncPlugin extends Plugin {
 		}
 
 		if (this.syncEngine?.isInProgress()) {
-			new Notice('Sync already in progress...');
+			new Notice('Sync already in progress…');
 			return;
 		}
 
-		await this.triggerSyncWithNotices();
+		await this.triggerSyncWithNotices('manual');
 	}
 
 	getS3Provider(): S3Provider | null {

@@ -130,6 +130,7 @@ export type SyncStatus =
 	| 'disabled';
 
 export interface SyncProgress {
+	phase: 'scanning' | 'syncing';
 	completed: number;
 	total: number;
 }
@@ -173,8 +174,8 @@ export interface VaultLike {
 	getHiddenFiles(patterns: string[]): Promise<VaultFile[]>;
 	getAbstractFileByPath(path: string): Promise<VaultEntry | null>;
 	readBinary(file: VaultFile): Promise<ArrayBuffer>;
-	modifyBinary(file: VaultFile, data: ArrayBuffer): Promise<void>;
-	createBinary(path: string, data: ArrayBuffer): Promise<void>;
+	modifyBinary(file: VaultFile, data: ArrayBuffer): Promise<VaultFile>;
+	createBinary(path: string, data: ArrayBuffer): Promise<VaultFile>;
 	createFolder(path: string): Promise<VaultFolder>;
 	rename(entry: VaultEntry, newPath: string): Promise<void>;
 	trashFile(file: VaultFile): Promise<void>;

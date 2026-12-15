@@ -38,14 +38,17 @@ export function createFakeVault(index: Map<string, VaultEntry>): FakeVault {
 		readBinary: () => Promise.resolve(new ArrayBuffer(0)),
 		modifyBinary: (file) => {
 			if (isHiddenPath(file.path)) hiddenWrites.push(file.path);
-			return Promise.resolve();
+			return Promise.resolve(file);
 		},
 		createBinary: (path) => {
+			const created: VaultFile = { path, stat: { mtime: 1, size: 1 } };
 			if (isHiddenPath(path)) {
 				hiddenWrites.push(path);
-				hidden.set(path, { path, stat: { mtime: 1, size: 1 } });
+				hidden.set(path, created);
+			} else {
+				index.set(path, created);
 			}
-			return Promise.resolve();
+			return Promise.resolve(created);
 		},
 		createFolder: (path) => Promise.resolve({ path }),
 		rename: () => Promise.resolve(),

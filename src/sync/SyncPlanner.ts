@@ -11,6 +11,7 @@ import {
 	VaultFile,
 	VaultLike,
 	SyncPlanItem,
+	SyncProgressCallback,
 	SyncStateRecord,
 } from '../types';
 import { normalizeEntityTag } from '../utils/etags';
@@ -57,6 +58,8 @@ export interface SyncPlan {
 	changedSyncedFileCount: number;
 }
 
+const PLAN_CONCURRENCY = 4;
+
 export class SyncPlanner {
 	constructor(
 		private vault: VaultLike,
@@ -65,51 +68,86 @@ export class SyncPlanner {
 		private settings: S3SyncSettings,
 	) {}
 
-	async buildPlan(): Promise<SyncPlan> {
-		const contexts = await this.discoverState();
+	async buildPlan(onProgress?: SyncProgressCallback): Promise<SyncPlan> {
+		const contexts = [...(await this.discoverState()).values()];
 		const items: SyncPlanItem[] = [];
 		let syncedFileCount = 0;
 		let changedSyncedFileCount = 0;
+		let completed = 0;
+		const total = contexts.length;
 
-		for (const ctx of contexts.values()) {
-			if (ctx.baseline) {
-				syncedFileCount++;
+		const reportProgress = (): void => {
+			try {
+				onProgress?.({ phase: 'scanning', completed, total });
+			} catch (error) {
+				console.error('[S3 Sync] Progress update failed:', error);
 			}
+		};
 
-			const local = await this.classifyLocal(ctx);
-			const remote = await this.classifyRemote(ctx);
+		if (total > 0) reportProgress();
 
-			if (!ctx.baseline && local === 'L+' && remote === 'R+') {
-				await this.computeLocalFingerprint(ctx);
-				await this.ensureRemoteFingerprint(ctx);
+		let nextIndex = 0;
+		let aborted = false;
+
+		const worker = async (): Promise<Error | undefined> => {
+			while (!aborted) {
+				const index = nextIndex++;
+				if (index >= total) return undefined;
+				const ctx = contexts[index]!;
+
+				try {
+					if (ctx.baseline) {
+						syncedFileCount++;
+					}
+
+					const local = await this.classifyLocal(ctx);
+					const remote = await this.classifyRemote(ctx);
+
+					if (!ctx.baseline && local === 'L+' && remote === 'R+') {
+						await this.computeLocalFingerprint(ctx);
+						await this.ensureRemoteFingerprint(ctx);
+					}
+
+					const input: DecisionInput = {
+						path: ctx.path,
+						local,
+						remote,
+						hasUnresolvedConflict: ctx.conflict !== undefined,
+						hasConflictArtifacts: ctx.hasConflictArtifacts,
+						localFingerprint: ctx.localFingerprint,
+						remoteFingerprint: ctx.remoteFingerprint,
+					};
+
+					const item = decide(input);
+
+					if (item.action !== 'skip') {
+						if (ctx.remote?.objectInfo.etag) {
+							item.expectedRemoteEtag = normalizeEntityTag(ctx.remote.objectInfo.etag);
+						}
+						if (!ctx.remote) {
+							item.expectRemoteAbsent = true;
+						}
+						this.attachLocalPreconditions(item, ctx);
+						if (ctx.baseline && item.action !== 'adopt' && item.action !== 'forget') {
+							changedSyncedFileCount++;
+						}
+						items.push(item);
+					}
+				} catch (error) {
+					aborted = true;
+					return error instanceof Error ? error : new Error(String(error));
+				} finally {
+					completed++;
+					reportProgress();
+				}
 			}
+			return undefined;
+		};
 
-			const input: DecisionInput = {
-				path: ctx.path,
-				local,
-				remote,
-				hasUnresolvedConflict: ctx.conflict !== undefined,
-				hasConflictArtifacts: ctx.hasConflictArtifacts,
-				localFingerprint: ctx.localFingerprint,
-				remoteFingerprint: ctx.remoteFingerprint,
-			};
-
-			const item = decide(input);
-
-			if (item.action !== 'skip') {
-				if (ctx.remote?.objectInfo.etag) {
-					item.expectedRemoteEtag = normalizeEntityTag(ctx.remote.objectInfo.etag);
-				}
-				if (!ctx.remote) {
-					item.expectRemoteAbsent = true;
-				}
-				this.attachLocalPreconditions(item, ctx);
-				if (ctx.baseline && item.action !== 'adopt' && item.action !== 'forget') {
-					changedSyncedFileCount++;
-				}
-				items.push(item);
-			}
-		}
+		const workerCount = Math.min(PLAN_CONCURRENCY, total);
+		const errors = await Promise.all(Array.from({ length: workerCount }, () => worker()));
+		const firstError = errors.find((error): error is Error => error !== undefined);
+		if (firstError) throw firstError;
 
 		return {
 			items: this.sortPlan(items),

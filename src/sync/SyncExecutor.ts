@@ -51,7 +51,7 @@ export class SyncExecutor {
 		// A failing UI callback must not abort execution while items are still in flight.
 		const reportProgress = (): void => {
 			try {
-				onProgress?.({ completed, total: plan.length });
+				onProgress?.({ phase: 'syncing', completed, total: plan.length });
 			} catch (error) {
 				console.error('[S3 Sync] Progress update failed:', error);
 			}
@@ -176,14 +176,10 @@ export class SyncExecutor {
 				'obsidian-fingerprint': contentFingerprint,
 			},
 		});
-		// Deliberately re-read: this proves the file did not change *during*
-		// the upload, so the stale pre-upload entry would defeat the check.
-		this.assertLocalUnchanged({
-			...item,
-			expectedLocalMtime: localMtime,
-			expectedLocalSize: localSize,
-		}, 'upload', await this.vault.getAbstractFileByPath(item.path));
 
+		// Always record the uploaded snapshot even if the user edited the file
+		// mid-upload: the next sync will then see R= and LΔ and cleanly upload
+		// the newer edit instead of declaring a false conflict against our own upload.
 		const record: SyncStateRecord = {
 			path: item.path,
 			contentFingerprint,
@@ -196,7 +192,6 @@ export class SyncExecutor {
 		await this.journal.deleteConflict(item.path);
 	}
 
-	/** The sleep(0) lets Obsidian's file indexer observe the written file. */
 	private async executeDownload(item: SyncPlanItem): Promise<void> {
 		const downloaded = await this.s3Provider.downloadFileWithMetadata(item.path);
 		if (!downloaded) {
@@ -205,15 +200,7 @@ export class SyncExecutor {
 
 		const existing = await this.vault.getAbstractFileByPath(item.path);
 		this.assertLocalUnchanged(item, 'download', existing);
-		await this.writeLocalFile(item.path, downloaded.content, existing);
-		await new Promise((resolve) => window.setTimeout(resolve, 0));
-
-		// Re-read deliberately: the record must carry the mtime/size of the
-		// file as it landed on disk, not as it looked before the write.
-		const localFile = await this.vault.getAbstractFileByPath(item.path);
-		if (!isVaultFile(localFile)) {
-			throw new Error(`Downloaded file not found in vault: ${item.path}`);
-		}
+		const localFile = await this.writeLocalFile(item.path, downloaded.content, existing);
 
 		const record: SyncStateRecord = {
 			path: item.path,
@@ -261,13 +248,19 @@ export class SyncExecutor {
 			if (!isVaultFile(file)) {
 				throw new Error(`File not found for conflict: ${item.path}`);
 			}
+			const existingLocalArtifact = await this.vault.getAbstractFileByPath(localArtifactPath);
+			if (existingLocalArtifact) {
+				throw new Error(`Conflict artifact already exists: ${localArtifactPath}`);
+			}
 			originalFile = file;
 		}
 
+		let wroteRemoteArtifact = false;
 		if (mode === 'both' || mode === 'remote-only') {
 			const downloaded = await this.s3Provider.downloadFileWithMetadata(item.path);
 			if (downloaded) {
 				await this.writeLocalFile(remoteArtifactPath, downloaded.content);
+				wroteRemoteArtifact = true;
 			}
 		}
 
@@ -278,7 +271,7 @@ export class SyncExecutor {
 			path: item.path,
 			mode,
 			localArtifactPath: originalFile ? localArtifactPath : undefined,
-			remoteArtifactPath: (mode === 'both' || mode === 'remote-only') ? remoteArtifactPath : undefined,
+			remoteArtifactPath: wroteRemoteArtifact ? remoteArtifactPath : undefined,
 		});
 
 		if (originalFile) {
@@ -295,17 +288,16 @@ export class SyncExecutor {
 		path: string,
 		content: Uint8Array,
 		known?: VaultEntry | null,
-	): Promise<void> {
+	): Promise<VaultFile> {
 		const existingFile = known !== undefined
 			? known
 			: await this.vault.getAbstractFileByPath(path);
 		if (isVaultFile(existingFile)) {
-			await this.vault.modifyBinary(existingFile, toArrayBuffer(content));
-			return;
+			return await this.vault.modifyBinary(existingFile, toArrayBuffer(content));
 		}
 
 		await this.ensureParentFolders(path);
-		await this.vault.createBinary(path, toArrayBuffer(content));
+		return await this.vault.createBinary(path, toArrayBuffer(content));
 	}
 
 	private async ensureParentFolders(path: string): Promise<void> {

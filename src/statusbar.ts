@@ -89,7 +89,7 @@ export class StatusBar {
 			this.renderedStatus = status;
 		}
 		const count = status === 'conflicts' ? ` ${this.syncState.conflictCount}` : '';
-		textEl.setText(` ${this.getStatusText(spec.label)}${count}`);
+		textEl.setText(`${this.getStatusText(spec.label)}${count}`);
 		setTooltip(statusBarEl, this.getTooltipContent());
 	}
 
@@ -99,7 +99,8 @@ export class StatusBar {
 			return defaultLabel;
 		}
 
-		return `Syncing ${progress.completed}/${progress.total}`;
+		const verb = progress.phase === 'scanning' ? 'Scanning' : 'Syncing';
+		return `${verb} ${progress.completed}/${progress.total}`;
 	}
 
 	private getTooltipContent(): string {

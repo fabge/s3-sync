@@ -18,7 +18,7 @@ jest.mock('../../src/utils/vaultFiles', () => ({
 }));
 
 import { App, FileStats, TFile, TFolder, Vault } from 'obsidian';
-import { VaultEntry, VaultLike } from '../../src/types';
+import { VaultEntry, VaultFile, VaultLike } from '../../src/types';
 import { createFakeVault } from '../helpers/vaultPort';
 import { SyncExecutor } from '../../src/sync/SyncExecutor';
 import {
@@ -110,7 +110,7 @@ interface ExecutorInternals {
 	executeDeleteRemote(item: SyncPlanItem): Promise<void>;
 	executeConflict(item: SyncPlanItem): Promise<void>;
 	executeForget(item: SyncPlanItem): Promise<void>;
-	writeLocalFile(path: string, content: Uint8Array): Promise<void>;
+	writeLocalFile(path: string, content: Uint8Array): Promise<VaultFile>;
 	ensureParentFolders(path: string): Promise<void>;
 	toSyncError(path: string, action: SyncAction, error: unknown): SyncError;
 	log(message: string): void;
@@ -275,8 +275,8 @@ function createExecutorContext(): ExecutorContext {
 		getAbstractFileByPath: (path: string) =>
 			Promise.resolve(vault.getAbstractFileByPath(path) as VaultEntry | null),
 		readBinary: (file) => vault.readBinary(file as unknown as TFile),
-		modifyBinary: (file, data) => vault.modifyBinary(file as unknown as TFile, data),
-		createBinary: async (path, data) => { await vault.createBinary(path, data); },
+		modifyBinary: async (file, data) => { await vault.modifyBinary(file as unknown as TFile, data); return file; },
+		createBinary: (path, data) => vault.createBinary(path, data),
 		createFolder: (path) => vault.createFolder(path),
 		rename: (entry, newPath) => vault.rename(entry as unknown as TFile, newPath),
 		trashFile: (file) => app.fileManager.trashFile(file as unknown as TFile),
@@ -351,9 +351,9 @@ describe('SyncExecutor', () => {
 			);
 
 			expect(progress).toEqual([
-				{ completed: 0, total: 2 },
-				{ completed: 1, total: 2 },
-				{ completed: 2, total: 2 },
+				{ phase: 'syncing', completed: 0, total: 2 },
+				{ phase: 'syncing', completed: 1, total: 2 },
+				{ phase: 'syncing', completed: 2, total: 2 },
 			]);
 		});
 
@@ -697,7 +697,7 @@ describe('SyncExecutor', () => {
 			expect(journal.setStateRecord).not.toHaveBeenCalled();
 		});
 
-		it('does not record an upload if the local file mutates mid-upload', async () => {
+		it('records the uploaded snapshot even if the local file mutates mid-upload', async () => {
 			const { internals, app, addFile, s3Provider, journal } = createExecutorContext();
 			const file = addFile('notes/test.md', 'upload me', { mtime: 444, size: 9 });
 			app.vault.getAbstractFileByPath.mockReturnValue(file);
@@ -708,9 +708,15 @@ describe('SyncExecutor', () => {
 				return 'etag-uploaded';
 			});
 
-			await expect(internals.executeUpload(createPlanItem('upload'))).rejects.toThrow('Local file notes/test.md changed since planning. Skipping upload.');
+			await internals.executeUpload(createPlanItem('upload'));
 
-			expect(journal.setStateRecord).not.toHaveBeenCalled();
+			expect(journal.setStateRecord).toHaveBeenCalledWith({
+				path: 'notes/test.md',
+				contentFingerprint: 'upload-fingerprint',
+				localMtime: 444,
+				localSize: 9,
+				remoteEtag: 'etag-uploaded',
+			});
 		});
 
 		it('throws when the local file is not present in the vault', async () => {
@@ -725,7 +731,7 @@ describe('SyncExecutor', () => {
 		it('downloads content, writes the raw bytes locally, and records new state', async () => {
 			const { internals, addFile, s3Provider, journal, app } = createExecutorContext();
 			const localFile = addFile('notes/test.md', 'hello world', { mtime: 654, size: 11 });
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(undefined);
+			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(localFile);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: encode('hello world') }));
 			app.vault.getAbstractFileByPath.mockReturnValue(localFile);
 
@@ -751,7 +757,7 @@ describe('SyncExecutor', () => {
 			const { internals, addFile, s3Provider, app } = createExecutorContext();
 			const plaintext = new Uint8Array([7, 8, 9]);
 			const localFile = addFile('notes/test.png', plaintext, { mtime: 777, size: 3 });
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(undefined);
+			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(localFile);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: plaintext }));
 			app.vault.getAbstractFileByPath.mockReturnValue(localFile);
 
@@ -775,7 +781,7 @@ describe('SyncExecutor', () => {
 		it('does not overwrite a local file that changed after planning', async () => {
 			const { internals, addFile, s3Provider, app } = createExecutorContext();
 			const changedFile = addFile('notes/test.md', 'changed', { mtime: 999, size: 7 });
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(undefined);
+			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(changedFile);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult());
 			app.vault.getAbstractFileByPath.mockReturnValue(changedFile);
 
@@ -789,7 +795,7 @@ describe('SyncExecutor', () => {
 		it('does not overwrite a file that appeared after planning', async () => {
 			const { internals, addFile, s3Provider, app } = createExecutorContext();
 			const newFile = addFile('notes/test.md', 'new local');
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(undefined);
+			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(newFile);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult());
 			app.vault.getAbstractFileByPath.mockReturnValue(newFile);
 
@@ -797,15 +803,6 @@ describe('SyncExecutor', () => {
 				expectLocalAbsent: true,
 			}))).rejects.toThrow('Local file notes/test.md appeared since planning. Skipping download.');
 			expect(writeSpy).not.toHaveBeenCalled();
-		});
-
-		it('throws when the downloaded file is not found after writing', async () => {
-			const { internals, s3Provider, app } = createExecutorContext();
-			jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(undefined);
-			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult());
-			app.vault.getAbstractFileByPath.mockReturnValue(null);
-
-			await expect(internals.executeDownload(createPlanItem('download'))).rejects.toThrow('Downloaded file not found in vault: notes/test.md');
 		});
 	});
 
@@ -944,8 +941,7 @@ describe('SyncExecutor', () => {
 		it('creates both LOCAL_ and REMOTE_ artifacts for subdirectory conflicts', async () => {
 			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
 			const file = addFile('notes/test.md', 'local body');
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(undefined);
-			app.vault.getAbstractFileByPath.mockReturnValue(file);
+			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(file);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: encode('remote body') }));
 
 			await internals.executeConflict(createPlanItem('conflict', {
@@ -968,10 +964,23 @@ describe('SyncExecutor', () => {
 			expect(setConflictOrder).toBeLessThan(renameOrder);
 		});
 
+		it('aborts before persisting conflict record if LOCAL_ artifact already exists', async () => {
+			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
+			addFile('notes/test.md', 'local body');
+			addFile('notes/LOCAL_test.md', 'stale artifact');
+
+			await expect(internals.executeConflict(createPlanItem('conflict', {
+				conflictMode: 'both',
+			}))).rejects.toThrow('Conflict artifact already exists: notes/LOCAL_test.md');
+
+			expect(s3Provider.downloadFileWithMetadata).not.toHaveBeenCalled();
+			expect(journal.setConflict).not.toHaveBeenCalled();
+			expect(app.vault.rename).not.toHaveBeenCalled();
+		});
+
 		it('does not displace the original when the remote download fails', async () => {
 			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
-			const file = addFile('notes/test.md', 'local body');
-			app.vault.getAbstractFileByPath.mockReturnValue(file);
+			addFile('notes/test.md', 'local body');
 			s3Provider.downloadFileWithMetadata.mockRejectedValue(new Error('network down'));
 
 			await expect(internals.executeConflict(createPlanItem('conflict', {
@@ -984,8 +993,7 @@ describe('SyncExecutor', () => {
 
 		it('does not rename a local conflict file that changed after planning', async () => {
 			const { internals, addFile, app } = createExecutorContext();
-			const file = addFile('notes/test.md', 'changed', { mtime: 999, size: 7 });
-			app.vault.getAbstractFileByPath.mockReturnValue(file);
+			addFile('notes/test.md', 'changed', { mtime: 999, size: 7 });
 
 			await expect(internals.executeConflict(createPlanItem('conflict', {
 				conflictMode: 'local-only',
@@ -1010,7 +1018,6 @@ describe('SyncExecutor', () => {
 		it('creates only a LOCAL_ artifact for root-level local-only conflicts', async () => {
 			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
 			const file = addFile('test.md', 'local body');
-			app.vault.getAbstractFileByPath.mockReturnValue(file);
 
 			await internals.executeConflict(createPlanItem('conflict', {
 				path: 'test.md',
@@ -1029,7 +1036,7 @@ describe('SyncExecutor', () => {
 
 		it('creates only a REMOTE_ artifact for remote-only conflicts', async () => {
 			const { internals, app, s3Provider, journal } = createExecutorContext();
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(undefined);
+			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue({ path: 'images/REMOTE_test.png', stat: { mtime: 1, size: 3 } });
 			app.vault.getAbstractFileByPath.mockReturnValue(null);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: new Uint8Array([7, 8, 9]) }));
 

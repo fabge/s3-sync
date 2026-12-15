@@ -1,6 +1,5 @@
 /** Periodic sync timer wrapper. */
 
-import { Plugin } from 'obsidian';
 import { SyncEngine } from './SyncEngine';
 import {
 	cloneSettings,
@@ -9,69 +8,69 @@ import {
 	SyncResult,
 } from '../types';
 
-export class SyncScheduler {
-    private intervalId: number | null = null;
-    private isEnabled = false;
-    private settings: S3SyncSettings;
+export type SyncTriggerSource = 'manual' | 'auto';
 
-    private onSyncStart?: () => void;
-    private onSyncProgress?: SyncProgressCallback;
-    private onSyncComplete?: (result: SyncResult) => void;
-    constructor(
-        private plugin: Plugin,
-        private syncEngine: SyncEngine,
-        settings: S3SyncSettings,
-    ) {
-        this.settings = cloneSettings(settings);
-    }
+export class SyncScheduler {
+	private intervalId: number | null = null;
+	private isEnabled = false;
+	private settings: S3SyncSettings;
+
+	private onSyncStart?: (source: SyncTriggerSource) => void;
+	private onSyncProgress?: SyncProgressCallback;
+	private onSyncComplete?: (result: SyncResult, source: SyncTriggerSource) => void;
+
+	constructor(
+		private syncEngine: SyncEngine,
+		settings: S3SyncSettings,
+	) {
+		this.settings = cloneSettings(settings);
+	}
 
 	setCallbacks(callbacks: {
-		onSyncStart?: () => void;
+		onSyncStart?: (source: SyncTriggerSource) => void;
 		onSyncProgress?: SyncProgressCallback;
-		onSyncComplete?: (result: SyncResult) => void;
+		onSyncComplete?: (result: SyncResult, source: SyncTriggerSource) => void;
 	}): void {
 		this.onSyncStart = callbacks.onSyncStart;
 		this.onSyncProgress = callbacks.onSyncProgress;
 		this.onSyncComplete = callbacks.onSyncComplete;
-    }
+	}
 
-    /** Only stores the settings; main restarts the scheduler on settings changes. */
-    updateSettings(settings: S3SyncSettings): void {
-        this.settings = cloneSettings(settings);
-    }
+	/** Only stores the settings; main restarts the scheduler on settings changes. */
+	updateSettings(settings: S3SyncSettings): void {
+		this.settings = cloneSettings(settings);
+	}
 
-    start(): void {
-        if (this.isEnabled) return;
-        if (!this.settings.syncEnabled || !this.settings.autoSyncEnabled) return;
+	start(): void {
+		if (this.isEnabled) return;
+		if (!this.settings.syncEnabled || !this.settings.autoSyncEnabled) return;
 
-        this.isEnabled = true;
-        const intervalMs = this.settings.syncIntervalMinutes * 60 * 1000;
+		this.isEnabled = true;
+		const intervalMs = this.settings.syncIntervalMinutes * 60 * 1000;
 
-        this.intervalId = this.plugin.registerInterval(
-            window.setInterval(() => {
-                void this.triggerSync();
-            }, intervalMs)
-        ) as unknown as number;
-    }
+		this.intervalId = window.setInterval(() => {
+			void this.triggerSync('auto');
+		}, intervalMs);
+	}
 
-    stop(): void {
-        if (!this.isEnabled) return;
-        if (this.intervalId !== null) {
-            window.clearInterval(this.intervalId);
-            this.intervalId = null;
-        }
-        this.isEnabled = false;
-    }
+	stop(): void {
+		if (!this.isEnabled) return;
+		if (this.intervalId !== null) {
+			window.clearInterval(this.intervalId);
+			this.intervalId = null;
+		}
+		this.isEnabled = false;
+	}
 
-    async triggerSync(): Promise<SyncResult | null> {
-        if (this.syncEngine.isInProgress()) {
-            return null;
-        }
+	async triggerSync(source: SyncTriggerSource = 'manual'): Promise<SyncResult | null> {
+		if (this.syncEngine.isInProgress()) {
+			return null;
+		}
 
-        this.onSyncStart?.();
+		this.onSyncStart?.(source);
 
 		const result = await this.syncEngine.sync(this.onSyncProgress);
-		this.onSyncComplete?.(result);
+		this.onSyncComplete?.(result, source);
 		return result;
 	}
 }

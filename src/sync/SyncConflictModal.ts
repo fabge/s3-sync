@@ -31,7 +31,8 @@ export class SyncConflictModal extends Modal {
 		}
 
 		this.contentEl.createEl('p', {
-			text: 'Each conflict has local and remote copies beside it. Keep the version you want and delete both copies to resolve it.',
+			// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal artifact prefixes
+			text: 'Conflict copies are saved beside each file as LOCAL_ and/or REMOTE_. Put the version you want at the original path, delete the LOCAL_/REMOTE_ copies, then sync again.',
 		});
 
 		const actions = this.contentEl.createDiv({ cls: 's3-sync-conflict-actions' });

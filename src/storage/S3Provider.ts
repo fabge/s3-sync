@@ -1,228 +1,424 @@
-/** S3 adapter. Uses ObsidianHttpHandler for CORS-safe requests and normalizes ETags. */
+/** Minimal AWS S3 client over Obsidian `requestUrl` with SigV4 signing and timeouts. */
 
-import {
-    S3Client,
-    S3ClientConfig,
-    ListObjectsV2Command,
-    GetObjectCommand,
-    PutObjectCommand,
-    DeleteObjectCommand,
-    HeadBucketCommand,
-    HeadObjectCommand,
-    ListObjectsV2CommandOutput,
-} from '@aws-sdk/client-s3';
+import { requestUrl, RequestUrlParam, RequestUrlResponse } from 'obsidian';
 import { cloneSettings, S3DownloadResult, S3HeadResult, S3ObjectInfo, S3SyncSettings } from '../types';
 import { normalizeEntityTag } from '../utils/etags';
-import { ObsidianHttpHandler } from './ObsidianHttpHandler';
+import { toArrayBuffer } from '../utils/vaultFiles';
+import { awsUriEncode, encodeS3Path, signS3Request } from './sigv4';
 
-function buildS3ClientConfig(settings: S3SyncSettings): S3ClientConfig {
-    return {
-        region: settings.region || 'eu-central-1',
-        credentials: {
-            accessKeyId: settings.accessKeyId,
-            secretAccessKey: settings.secretAccessKey,
-        },
-		requestHandler: new ObsidianHttpHandler(),
-    };
+const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_TRANSFER_TIMEOUT_MS = 120_000;
+const MAX_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 250;
+
+const REGION_PATTERN = /^[a-z0-9-]+$/;
+const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+
+export type RequestUrlFn = (params: RequestUrlParam) => Promise<RequestUrlResponse>;
+
+export interface S3ProviderOptions {
+	requestFn?: RequestUrlFn;
+	timeoutMs?: number;
+	transferTimeoutMs?: number;
+	retryBaseDelayMs?: number;
+}
+
+class S3TimeoutError extends Error {
+	constructor(timeoutMs: number) {
+		super(`S3 request timed out after ${Math.round(timeoutMs / 1000)}s`);
+		this.name = 'S3TimeoutError';
+	}
+}
+
+export class S3Error extends Error {
+	constructor(
+		message: string,
+		public readonly code: string,
+		public readonly statusCode: number,
+	) {
+		super(message);
+		this.name = code || 'S3Error';
+	}
+}
+
+function validateBucket(bucket: string): string | null {
+	if (!bucket) return 'Bucket name is required';
+	if (!BUCKET_PATTERN.test(bucket) || bucket.includes('..')) {
+		return `Invalid bucket name: "${bucket}"`;
+	}
+	return null;
+}
+
+function validateRegion(region: string): string | null {
+	if (!region) return 'AWS S3 requires a region';
+	if (!REGION_PATTERN.test(region)) {
+		return `Invalid AWS region: "${region}"`;
+	}
+	return null;
 }
 
 function validateConnectionSettings(settings: S3SyncSettings): string[] {
-    const errors: string[] = [];
-    if (!settings.bucket) errors.push('Bucket name is required');
-    if (!settings.accessKeyId) errors.push('Access Key ID is required');
-    if (!settings.secretAccessKey) errors.push('Secret Access Key is required');
-    if (!settings.region) errors.push('AWS S3 requires a region');
-    return errors;
+	const errors: string[] = [];
+	const bucketError = validateBucket(settings.bucket);
+	if (bucketError) errors.push(bucketError);
+	if (!settings.accessKeyId) errors.push('Access Key ID is required');
+	if (!settings.secretAccessKey) errors.push('Secret Access Key is required');
+	const regionError = validateRegion(settings.region);
+	if (regionError) errors.push(regionError);
+	return errors;
+}
+
+function decodeXmlEntities(text: string): string {
+	return text.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (_, entity: string) => {
+		if (entity === 'amp') return '&';
+		if (entity === 'lt') return '<';
+		if (entity === 'gt') return '>';
+		if (entity === 'quot') return '"';
+		if (entity === 'apos') return "'";
+		if (entity.startsWith('#x')) return String.fromCodePoint(Number.parseInt(entity.slice(2), 16));
+		return String.fromCodePoint(Number.parseInt(entity.slice(1), 10));
+	});
+}
+
+function extractXmlTag(xml: string, tag: string): string | undefined {
+	const match = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`).exec(xml);
+	return match?.[1] !== undefined ? decodeXmlEntities(match[1]) : undefined;
+}
+
+function parseListObjectsXml(xml: string): {
+	objects: S3ObjectInfo[];
+	nextContinuationToken?: string;
+} {
+	if (!/<ListBucketResult[\s>]/.test(xml) || !xml.includes('</ListBucketResult>')) {
+		throw new Error('Incomplete or malformed S3 ListObjectsV2 response');
+	}
+
+	const isTruncatedRaw = extractXmlTag(xml, 'IsTruncated');
+	if (isTruncatedRaw !== 'true' && isTruncatedRaw !== 'false') {
+		throw new Error('S3 ListObjectsV2 response missing valid IsTruncated flag');
+	}
+
+	const objects: S3ObjectInfo[] = [];
+	const contentsRegex = /<Contents>([\s\S]*?)<\/Contents>/g;
+	let match: RegExpExecArray | null;
+	while ((match = contentsRegex.exec(xml)) !== null) {
+		const block = match[1] ?? '';
+		const key = extractXmlTag(block, 'Key');
+		if (!key || key.endsWith('/')) continue;
+		const etag = extractXmlTag(block, 'ETag');
+		objects.push({ key, etag });
+	}
+
+	const isTruncated = isTruncatedRaw === 'true';
+	const nextContinuationToken = isTruncated
+		? extractXmlTag(xml, 'NextContinuationToken')
+		: undefined;
+	if (isTruncated && !nextContinuationToken) {
+		throw new Error('Truncated S3 ListObjectsV2 response missing NextContinuationToken');
+	}
+
+	return { objects, nextContinuationToken };
+}
+
+function lowerCaseHeaders(headers?: Record<string, string>): Record<string, string> {
+	const result: Record<string, string> = {};
+	if (!headers) return result;
+	for (const [key, value] of Object.entries(headers)) {
+		result[key.toLowerCase()] = value;
+	}
+	return result;
+}
+
+function isRetryableStatus(status: number): boolean {
+	return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function isRetryableError(error: unknown, method: 'GET' | 'PUT' | 'HEAD' | 'DELETE'): boolean {
+	if (error instanceof S3Error) {
+		return isRetryableStatus(error.statusCode);
+	}
+	// requestUrl cannot abort an in-flight write, so retrying a timed-out PUT/DELETE
+	// risks concurrent duplicate writes racing against conditional headers.
+	if (error instanceof S3TimeoutError && (method === 'PUT' || method === 'DELETE')) {
+		return false;
+	}
+	return true;
 }
 
 export class S3Provider {
-    private client: S3Client | null = null;
-    private settings: S3SyncSettings;
+	private settings: S3SyncSettings;
+	private requestFn: RequestUrlFn;
+	private timeoutMs: number;
+	private transferTimeoutMs: number;
+	private retryBaseDelayMs: number;
 
-    constructor(settings: S3SyncSettings, client?: S3Client) {
-        this.settings = cloneSettings(settings);
-        this.client = client ?? null;
-    }
+	constructor(settings: S3SyncSettings, options?: S3ProviderOptions) {
+		this.settings = cloneSettings(settings);
+		this.requestFn = options?.requestFn ?? requestUrl;
+		this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		this.transferTimeoutMs = options?.transferTimeoutMs ?? options?.timeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS;
+		this.retryBaseDelayMs = options?.retryBaseDelayMs ?? RETRY_BASE_DELAY_MS;
+	}
 
-    updateSettings(settings: S3SyncSettings): void {
-        this.settings = cloneSettings(settings);
-        this.client = null;
-    }
+	updateSettings(settings: S3SyncSettings): void {
+		this.settings = cloneSettings(settings);
+	}
 
-    private getClient(): S3Client {
-        if (!this.client) {
-            this.client = new S3Client(buildS3ClientConfig(this.settings));
-        }
-        return this.client;
-    }
+	async testConnection(): Promise<string> {
+		const settings = this.settings;
+		const errors = validateConnectionSettings(settings);
+		if (errors.length > 0) {
+			throw new Error(`Configuration errors: ${errors.join(', ')}`);
+		}
 
-    async testConnection(): Promise<string> {
-        const settings = this.settings;
-        const errors = validateConnectionSettings(settings);
-        if (errors.length > 0) {
-            throw new Error(`Configuration errors: ${errors.join(', ')}`);
-        }
+		try {
+			await this.send('HEAD', '');
+			return `Connected successfully to ${settings.bucket}`;
+		} catch (error) {
+			if (error instanceof S3Error) {
+				if (error.code === 'NotFound' || error.statusCode === 404) {
+					throw new Error(`Bucket "${settings.bucket}" not found`);
+				}
+				if (error.code === 'AccessDenied' || error.statusCode === 403) {
+					throw new Error('Access denied. Check your credentials and bucket permissions.');
+				}
+				if (error.code === 'InvalidAccessKeyId') {
+					throw new Error('Invalid Access Key ID');
+				}
+				if (error.code === 'SignatureDoesNotMatch') {
+					throw new Error('Invalid Secret Access Key');
+				}
+				throw new Error(`Connection failed: ${error.message}`);
+			}
+			const message = error instanceof Error ? error.message : 'Unknown error';
+			if (message.includes('ENOTFOUND') || message.includes('getaddrinfo')) {
+				throw new Error('Could not reach S3. Check the region and your network connection.');
+			}
+			throw new Error(`Connection failed: ${message}`);
+		}
+	}
 
-        try {
-            await this.getClient().send(new HeadBucketCommand({
-                Bucket: settings.bucket,
-            }));
-            return `Connected successfully to ${settings.bucket}`;
-        } catch (error) {
-            const err = error as Error & { name?: string; $metadata?: { httpStatusCode?: number } };
+	async listObjects(): Promise<S3ObjectInfo[]> {
+		const objects: S3ObjectInfo[] = [];
+		let continuationToken: string | undefined;
 
-            if (err.name === 'NotFound' || err.$metadata?.httpStatusCode === 404) {
-                throw new Error(`Bucket "${settings.bucket}" not found`);
-            }
-            if (err.name === 'AccessDenied' || err.$metadata?.httpStatusCode === 403) {
-                throw new Error('Access denied. Check your credentials and bucket permissions.');
-            }
-            if (err.name === 'InvalidAccessKeyId') {
-                throw new Error('Invalid Access Key ID');
-            }
-            if (err.name === 'SignatureDoesNotMatch') {
-                throw new Error('Invalid Secret Access Key');
-            }
-            if (err.message?.includes('ENOTFOUND') || err.message?.includes('getaddrinfo')) {
-                throw new Error('Could not reach S3. Check the region and your network connection.');
-            }
-            throw new Error(`Connection failed: ${err.message || 'Unknown error'}`);
-        }
-    }
+		do {
+			const query: Record<string, string> = { 'list-type': '2' };
+			if (continuationToken) {
+				query['continuation-token'] = continuationToken;
+			}
+			const response = await this.send('GET', '', { query });
+			const xml = this.decodeText(response);
+			const page = parseListObjectsXml(xml);
+			objects.push(...page.objects);
+			continuationToken = page.nextContinuationToken;
+		} while (continuationToken);
 
-    async listObjects(): Promise<S3ObjectInfo[]> {
-        const settings = this.settings;
-        const client = this.getClient();
-        const objects: S3ObjectInfo[] = [];
-        let continuationToken: string | undefined;
+		return objects;
+	}
 
-        do {
-            const response: ListObjectsV2CommandOutput = await client.send(new ListObjectsV2Command({
-                Bucket: settings.bucket,
-                ContinuationToken: continuationToken,
-            }));
+	/** Get content and metadata together to avoid a separate head+get race. */
+	async downloadFileWithMetadata(key: string): Promise<S3DownloadResult | null> {
+		try {
+			const response = await this.send('GET', key);
+			const content = new Uint8Array(response.arrayBuffer ?? new ArrayBuffer(0));
+			return { content, ...this.toS3HeadResult(response.headers) };
+		} catch (error) {
+			if (error instanceof S3Error && (error.statusCode === 404 || error.code === 'NoSuchKey' || error.code === 'NotFound')) {
+				return null;
+			}
+			throw error;
+		}
+	}
 
-            for (const item of response.Contents ?? []) {
-                if (item.Key && !item.Key.endsWith('/')) {
-                    objects.push({
-                        key: item.Key,
-                        etag: item.ETag,
-                    });
-                }
-            }
+	async headObject(key: string): Promise<S3HeadResult | null> {
+		try {
+			const response = await this.send('HEAD', key);
+			return this.toS3HeadResult(response.headers);
+		} catch (error) {
+			if (error instanceof S3Error && (error.statusCode === 404 || error.code === 'NoSuchKey' || error.code === 'NotFound')) {
+				return null;
+			}
+			throw error;
+		}
+	}
 
-            continuationToken = response.NextContinuationToken;
-        } while (continuationToken);
+	/** Upload with optional conditional headers; ETag quotes are re-added for S3. */
+	async uploadFile(
+		key: string,
+		content: Uint8Array,
+		options?: { ifMatch?: string; ifNoneMatch?: string; metadata?: Record<string, string> },
+	): Promise<string> {
+		const headers: Record<string, string> = {
+			'content-type': 'application/octet-stream',
+		};
+		const ifMatch = this.toConditionalEntityTag(options?.ifMatch);
+		const ifNoneMatch = this.toConditionalEntityTag(options?.ifNoneMatch);
+		if (ifMatch) headers['if-match'] = ifMatch;
+		if (ifNoneMatch) headers['if-none-match'] = ifNoneMatch;
 
-        return objects;
-    }
+		for (const [metaKey, metaValue] of Object.entries(options?.metadata ?? {})) {
+			headers[`x-amz-meta-${metaKey.toLowerCase()}`] = metaValue;
+		}
 
-    /** Get content and metadata together to avoid a separate head+get race. */
-    async downloadFileWithMetadata(key: string): Promise<S3DownloadResult | null> {
-        const settings = this.settings;
-        try {
-            const response = await this.getClient().send(new GetObjectCommand({
-                Bucket: settings.bucket,
-                Key: key,
-            }));
+		const response = await this.send('PUT', key, { headers, body: content });
+		const responseHeaders = lowerCaseHeaders(response.headers);
+		return normalizeEntityTag(responseHeaders['etag']);
+	}
 
-            if (!response.Body) {
-                throw new Error(`Empty response for key: ${key}`);
-            }
+	async deleteFile(key: string, ifMatch?: string): Promise<void> {
+		const headers: Record<string, string> = {};
+		const conditional = this.toConditionalEntityTag(ifMatch);
+		if (conditional) headers['if-match'] = conditional;
+		await this.send('DELETE', key, { headers });
+	}
 
-            const content = await this.bodyToUint8Array(response.Body, key);
-            return { content, ...this.toS3HeadResult(response) };
-        } catch (error) {
-            const err = error as Error & { name?: string };
-            if (err.name === 'NoSuchKey' || err.name === 'NotFound') {
-                return null;
-            }
-            throw error;
-        }
-    }
+	destroy(): void {
+		// Stateless over requestUrl; kept for plugin lifecycle symmetry.
+	}
 
-    /** ObsidianHttpHandler produces ReadableStream bodies, or Blob where streams are unavailable. */
-    private async bodyToUint8Array(body: unknown, key: string): Promise<Uint8Array> {
-        if (body instanceof Blob) {
-            return new Uint8Array(await body.arrayBuffer());
-        }
-        if (typeof ReadableStream === 'function' && body instanceof ReadableStream) {
-            return new Uint8Array(await new Response(body as ReadableStream<Uint8Array>).arrayBuffer());
-        }
-        throw new Error(`Unsupported response body type for key: ${key}`);
-    }
+	private toS3HeadResult(rawHeaders?: Record<string, string>): S3HeadResult {
+		const headers = lowerCaseHeaders(rawHeaders);
+		return {
+			etag: normalizeEntityTag(headers['etag']),
+			fingerprint: headers['x-amz-meta-obsidian-fingerprint'],
+		};
+	}
 
-    async headObject(key: string): Promise<S3HeadResult | null> {
-        const settings = this.settings;
-        try {
-            const response = await this.getClient().send(new HeadObjectCommand({
-                Bucket: settings.bucket,
-                Key: key,
-            }));
-            return this.toS3HeadResult(response);
-        } catch (error) {
-            const err = error as Error & { name?: string };
-            if (err.name === 'NoSuchKey' || err.name === 'NotFound') {
-                return null;
-            }
-            throw error;
-        }
-    }
+	private toConditionalEntityTag(etag?: string): string | undefined {
+		if (!etag) return undefined;
+		if (etag === '*') return etag;
+		return `"${normalizeEntityTag(etag)}"`;
+	}
 
-    private toS3HeadResult(response: {
-        ETag?: string;
-        Metadata?: Record<string, string>;
-    }): S3HeadResult {
-        const metadata = response.Metadata ?? {};
-        return {
-            etag: normalizeEntityTag(response.ETag),
-            fingerprint: metadata['obsidian-fingerprint'],
-        };
-    }
+	private buildEndpoint(key: string): { host: string; path: string } {
+		const region = this.settings.region || 'eu-central-1';
+		const bucket = this.settings.bucket;
+		const bucketError = validateBucket(bucket);
+		if (bucketError) throw new Error(bucketError);
+		const regionError = validateRegion(region);
+		if (regionError) throw new Error(regionError);
 
-    /** Upload with optional conditional headers; ETag quotes are re-added for S3. */
-    async uploadFile(
-        key: string,
-        content: Uint8Array,
-		options?: { ifMatch?: string; ifNoneMatch?: string; metadata?: Record<string, string> }
-    ): Promise<string> {
-        const settings = this.settings;
+		const dnsSuffix = region.startsWith('cn-') ? 'amazonaws.com.cn' : 'amazonaws.com';
+		// Dotted bucket names fail TLS wildcard matching on virtual-hosted URLs.
+		if (bucket.includes('.')) {
+			const encodedKey = key ? encodeS3Path(key) : '';
+			return {
+				host: `s3.${region}.${dnsSuffix}`,
+				path: `/${awsUriEncode(bucket)}${encodedKey || '/'}`,
+			};
+		}
+		return {
+			host: `${bucket}.s3.${region}.${dnsSuffix}`,
+			path: encodeS3Path(key),
+		};
+	}
 
-        const response = await this.getClient().send(new PutObjectCommand({
-            Bucket: settings.bucket,
-            Key: key,
-            Body: content,
-            IfMatch: this.toConditionalEntityTag(options?.ifMatch),
-            IfNoneMatch: this.toConditionalEntityTag(options?.ifNoneMatch),
-            Metadata: options?.metadata,
-        }));
+	private decodeText(response: RequestUrlResponse): string {
+		if (typeof response.text === 'string' && response.text.length > 0) {
+			return response.text;
+		}
+		if (response.arrayBuffer && response.arrayBuffer.byteLength > 0) {
+			return new TextDecoder().decode(response.arrayBuffer);
+		}
+		return '';
+	}
 
-        return normalizeEntityTag(response.ETag);
-    }
+	private async send(
+		method: 'GET' | 'PUT' | 'HEAD' | 'DELETE',
+		key: string,
+		options?: {
+			query?: Record<string, string>;
+			headers?: Record<string, string>;
+			body?: Uint8Array;
+		},
+	): Promise<RequestUrlResponse> {
+		const region = this.settings.region || 'eu-central-1';
+		const { host, path } = this.buildEndpoint(key);
 
-    private toConditionalEntityTag(etag?: string): string | undefined {
-        if (!etag) {
-            return undefined;
-        }
-        if (etag === '*') {
-            return etag;
-        }
-        return `"${normalizeEntityTag(etag)}"`;
-    }
+		let lastError: unknown;
+		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+			try {
+				const signed = await signS3Request(
+					{
+						method,
+						host,
+						path,
+						query: options?.query,
+						headers: options?.headers,
+						body: options?.body,
+					},
+					{
+						accessKeyId: this.settings.accessKeyId,
+						secretAccessKey: this.settings.secretAccessKey,
+						region,
+					},
+				);
 
-    async deleteFile(key: string, ifMatch?: string): Promise<void> {
-        const settings = this.settings;
-        await this.getClient().send(new DeleteObjectCommand({
-            Bucket: settings.bucket,
-            Key: key,
-            IfMatch: this.toConditionalEntityTag(ifMatch),
-        }));
-    }
+				const params: RequestUrlParam = {
+					url: signed.url,
+					method,
+					headers: signed.headers,
+					throw: false,
+				};
+				if (signed.contentType) {
+					params.contentType = signed.contentType;
+				}
+				if (options?.body !== undefined && method !== 'GET' && method !== 'HEAD') {
+					params.body = toArrayBuffer(options.body);
+				}
 
-    destroy(): void {
-        if (this.client) {
-            this.client.destroy();
-            this.client = null;
-        }
-    }
+				const timeoutMs = (method === 'PUT' || (method === 'GET' && key !== ''))
+					? this.transferTimeoutMs
+					: this.timeoutMs;
+				const response = await this.requestWithTimeout(params, timeoutMs);
+				if (response.status >= 200 && response.status < 300) {
+					return response;
+				}
+
+				throw this.buildS3Error(response);
+			} catch (error) {
+				lastError = error;
+				if (attempt >= MAX_ATTEMPTS || !isRetryableError(error, method)) {
+					throw error;
+				}
+				await new Promise((resolve) =>
+					window.setTimeout(resolve, this.retryBaseDelayMs * attempt),
+				);
+			}
+		}
+
+		throw lastError;
+	}
+
+	private async requestWithTimeout(
+		params: RequestUrlParam,
+		timeoutMs: number,
+	): Promise<RequestUrlResponse> {
+		let timeoutId: number | undefined;
+		const timeoutPromise = new Promise<never>((_, reject) => {
+			timeoutId = window.setTimeout(() => {
+				reject(new S3TimeoutError(timeoutMs));
+			}, timeoutMs);
+		});
+
+		try {
+			return await Promise.race([this.requestFn(params), timeoutPromise]);
+		} finally {
+			if (timeoutId !== undefined) {
+				window.clearTimeout(timeoutId);
+			}
+		}
+	}
+
+	private buildS3Error(response: RequestUrlResponse): S3Error {
+		const text = this.decodeText(response);
+		const code = extractXmlTag(text, 'Code')
+			?? (response.status === 404 ? 'NotFound'
+				: response.status === 403 ? 'AccessDenied'
+					: response.status === 412 ? 'PreconditionFailed'
+						: `HTTP_${response.status}`);
+		const message = extractXmlTag(text, 'Message') ?? `${code} (HTTP ${response.status})`;
+		return new S3Error(message, code, response.status);
+	}
 }

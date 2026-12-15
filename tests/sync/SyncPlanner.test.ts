@@ -199,8 +199,8 @@ describe('SyncPlanner', () => {
 			getAbstractFileByPath: (path: string) =>
 				Promise.resolve((vault.getAbstractFileByPath?.(path) ?? null) as VaultEntry | null),
 			readBinary: (file) => vault.readBinary(file as unknown as TFile),
-			modifyBinary: (file, data) => vault.modifyBinary(file as unknown as TFile, data),
-			createBinary: async (path, data) => { await vault.createBinary(path, data); },
+			modifyBinary: async (file, data) => { await vault.modifyBinary(file as unknown as TFile, data); return file; },
+			createBinary: (path, data) => vault.createBinary(path, data),
 			createFolder: (path) => vault.createFolder(path),
 			rename: (entry, newPath) => vault.rename(entry as unknown as TFile, newPath),
 			trashFile: () => Promise.resolve(),

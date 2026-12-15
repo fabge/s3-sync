@@ -1,15 +1,29 @@
 /**
  * Mock for Obsidian API
- * 
+ *
  * Provides minimal mock implementations of Obsidian classes and functions
  * needed for unit testing.
  */
 
+export const Platform = {
+    isMobile: false,
+    isDesktop: true,
+};
+
 export class Notice {
     message: string;
 
-    constructor(message: string) {
+    constructor(message: string, _timeout?: number) {
         this.message = message;
+    }
+
+    setMessage(message: string): this {
+        this.message = message;
+        return this;
+    }
+
+    hide(): void {
+        // Mock hide
     }
 }
 

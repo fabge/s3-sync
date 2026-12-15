@@ -72,7 +72,7 @@ export class SyncEngine {
 				this.journal,
 				this.settings,
 			);
-			const { items: plan, syncedFileCount, changedSyncedFileCount } = await planner.buildPlan();
+			const { items: plan, syncedFileCount, changedSyncedFileCount } = await planner.buildPlan(onProgress);
 			if (storedDestinationFingerprint === undefined) {
 				await withJournalContext(
 					'recording destination fingerprint',

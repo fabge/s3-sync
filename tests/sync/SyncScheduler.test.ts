@@ -4,7 +4,6 @@ jest.mock('../../src/sync/SyncEngine', () => ({
 	SyncEngine: jest.fn(),
 }));
 
-import { Plugin } from 'obsidian';
 import { SyncScheduler } from '../../src/sync/SyncScheduler';
 import { SyncEngine } from '../../src/sync/SyncEngine';
 import {
@@ -14,18 +13,12 @@ import {
 	SyncResult,
 } from '../../src/types';
 
-interface MockPlugin {
-	registerInterval: jest.Mock<number, [number]>;
-}
-
 interface MockSyncEngine {
 	isInProgress: jest.Mock<boolean, []>;
 	sync: jest.Mock<Promise<SyncResult>, [SyncProgressCallback?]>;
 }
 
 interface SchedulerContext {
-	plugin: Plugin;
-	pluginMocks: MockPlugin;
 	syncEngine: SyncEngine;
 	syncEngineMocks: MockSyncEngine;
 	scheduler: SyncScheduler;
@@ -55,20 +48,14 @@ function createSyncResult(overrides: Partial<SyncResult> = {}): SyncResult {
 
 function createSchedulerContext(overrides: Partial<S3SyncSettings> = {}): SchedulerContext {
 	const settings = createSettings(overrides);
-	const pluginMocks: MockPlugin = {
-		registerInterval: jest.fn((id: number) => id),
-	};
 	const syncEngineMocks: MockSyncEngine = {
 		isInProgress: jest.fn().mockReturnValue(false),
 		sync: jest.fn().mockResolvedValue(createSyncResult()),
 	};
-	const plugin = pluginMocks as unknown as Plugin;
 	const syncEngine = syncEngineMocks as unknown as SyncEngine;
-	const scheduler = new SyncScheduler(plugin, syncEngine, settings);
+	const scheduler = new SyncScheduler(syncEngine, settings);
 
 	return {
-		plugin,
-		pluginMocks,
 		syncEngine,
 		syncEngineMocks,
 		scheduler,
@@ -76,9 +63,6 @@ function createSchedulerContext(overrides: Partial<S3SyncSettings> = {}): Schedu
 	};
 }
 
-/**
- * Covers SyncScheduler public lifecycle, interval, and callback orchestration.
- */
 describe('SyncScheduler', () => {
 	let setIntervalSpy: jest.SpiedFunction<typeof globalThis.setInterval>;
 	let clearIntervalSpy: jest.SpiedFunction<typeof globalThis.clearInterval>;
@@ -102,48 +86,39 @@ describe('SyncScheduler', () => {
 		jest.useRealTimers();
 	});
 
-	/**
-	 * Verifies scheduler start and stop behavior around enablement guards and intervals.
-	 */
 	describe('start and stop', () => {
 		it('does not start when syncEnabled is false', () => {
-			const { scheduler, pluginMocks } = createSchedulerContext({ syncEnabled: false });
+			const { scheduler } = createSchedulerContext({ syncEnabled: false });
 
 			scheduler.start();
 
-			expect(pluginMocks.registerInterval).not.toHaveBeenCalled();
 			expect(setIntervalSpy).not.toHaveBeenCalled();
 		});
 
 		it('does not start when autoSyncEnabled is false', () => {
-			const { scheduler, pluginMocks } = createSchedulerContext({ autoSyncEnabled: false });
+			const { scheduler } = createSchedulerContext({ autoSyncEnabled: false });
 
 			scheduler.start();
 
-			expect(pluginMocks.registerInterval).not.toHaveBeenCalled();
 			expect(setIntervalSpy).not.toHaveBeenCalled();
 		});
 
 		it('does not register a second interval when start is called twice', () => {
-			const { scheduler, pluginMocks } = createSchedulerContext();
+			const { scheduler } = createSchedulerContext();
 
 			scheduler.start();
 			scheduler.start();
 
-			expect(pluginMocks.registerInterval).toHaveBeenCalledTimes(1);
 			expect(setIntervalSpy).toHaveBeenCalledTimes(1);
 		});
 
 		it('registers the interval using syncIntervalMinutes converted to milliseconds', () => {
-			const { scheduler, pluginMocks } = createSchedulerContext({ syncIntervalMinutes: 10 });
+			const { scheduler } = createSchedulerContext({ syncIntervalMinutes: 10 });
 
 			scheduler.start();
-			const registeredIntervalId = setIntervalSpy.mock.results[0]?.value;
 
 			expect(setIntervalSpy).toHaveBeenCalledTimes(1);
 			expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 600000);
-			expect(pluginMocks.registerInterval).toHaveBeenCalledTimes(1);
-			expect(pluginMocks.registerInterval).toHaveBeenCalledWith(registeredIntervalId as number);
 		});
 
 		it('clears the active interval and resets the scheduler state when stopped', () => {
@@ -164,11 +139,8 @@ describe('SyncScheduler', () => {
 		});
 	});
 
-	/**
-	 * Verifies scheduled ticks and triggerSync guard behavior without asserting engine internals.
-	 */
 	describe('scheduled ticks and trigger guards', () => {
-		it('triggers scheduled syncs on each timer tick', () => {
+		it('triggers scheduled syncs with auto source on each timer tick', () => {
 			const { scheduler, settings } = createSchedulerContext();
 			const triggerSyncSpy = jest.spyOn(scheduler, 'triggerSync').mockResolvedValue(null);
 
@@ -177,6 +149,8 @@ describe('SyncScheduler', () => {
 			jest.advanceTimersByTime(settings.syncIntervalMinutes * 60 * 1000);
 
 			expect(triggerSyncSpy).toHaveBeenCalledTimes(2);
+			expect(triggerSyncSpy).toHaveBeenNthCalledWith(1, 'auto');
+			expect(triggerSyncSpy).toHaveBeenNthCalledWith(2, 'auto');
 		});
 
 		it('skips triggerSync when the sync engine reports an in-progress run', async () => {
@@ -188,14 +162,10 @@ describe('SyncScheduler', () => {
 			expect(result).toBeNull();
 			expect(syncEngineMocks.sync).not.toHaveBeenCalled();
 		});
-
 	});
 
-	/**
-	 * Verifies callback ordering and triggerSync return values.
-	 */
 	describe('triggerSync callbacks', () => {
-		it('calls onSyncStart before syncing and onSyncComplete after a successful sync', async () => {
+		it('calls onSyncStart before syncing and onSyncComplete with source after a successful sync', async () => {
 			const { scheduler, syncEngineMocks } = createSchedulerContext();
 			const events: string[] = [];
 			const progressCallback: SyncProgressCallback = jest.fn();
@@ -206,18 +176,18 @@ describe('SyncScheduler', () => {
 			});
 
 			scheduler.setCallbacks({
-				onSyncStart: () => {
-					events.push('start');
+				onSyncStart: (source) => {
+					events.push(`start:${source}`);
 				},
 				onSyncProgress: progressCallback,
-				onSyncComplete: (syncResult: SyncResult) => {
-					events.push(`complete:${syncResult.filesUploaded}`);
+				onSyncComplete: (syncResult: SyncResult, source) => {
+					events.push(`complete:${syncResult.filesUploaded}:${source}`);
 				},
 			});
 
-			await scheduler.triggerSync();
+			await scheduler.triggerSync('manual');
 
-			expect(events).toEqual(['start', 'sync', 'complete:2']);
+			expect(events).toEqual(['start:manual', 'sync', 'complete:2:manual']);
 			expect(syncEngineMocks.sync).toHaveBeenCalledWith(progressCallback);
 		});
 
@@ -233,9 +203,6 @@ describe('SyncScheduler', () => {
 		});
 	});
 
-	/**
-	 * Verifies updateSettings only stores settings; main owns the restart.
-	 */
 	describe('settings updates', () => {
 		it('does not restart the timer itself; the next start uses the updated interval', () => {
 			const { scheduler } = createSchedulerContext({ syncIntervalMinutes: 5 });

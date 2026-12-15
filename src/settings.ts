@@ -1,4 +1,4 @@
-import { App, Notice, PluginSettingTab, Setting, TextAreaComponent } from 'obsidian';
+import { App, Notice, PluginSettingTab, Setting, TextAreaComponent, TextComponent } from 'obsidian';
 import type S3SyncPlugin from './main';
 import { SyncIntervalMinutes } from './types';
 import { validateHiddenPatterns } from './vault/hiddenPaths';
@@ -13,28 +13,44 @@ const SYNC_INTERVAL_NAMES: Record<SyncIntervalMinutes, string> = {
 };
 
 export class S3SyncSettingTab extends PluginSettingTab {
-	private hiddenPathsField: TextAreaComponent | null = null;
+	private pendingFlushers: (() => Promise<void>)[] = [];
 
 	constructor(app: App, private plugin: S3SyncPlugin) {
 		super(app, plugin);
 	}
 
-	/**
-	 * Blur alone is not enough: closing the modal while the field still has
-	 * focus would drop whatever was typed, so flush here as well.
-	 */
+	/** Flush any focused text fields before closing so edits aren't lost. */
 	hide(): void {
-		const field = this.hiddenPathsField;
-		this.hiddenPathsField = null;
-		if (field) {
-			// Cannot be awaited from a synchronous lifecycle hook, so failures
-			// are surfaced here rather than becoming an unhandled rejection.
-			this.applyHiddenPaths(field).catch((error: unknown) => {
-				console.error('[S3 Sync] Could not save hidden paths:', error);
-				new Notice('Could not save hidden folder patterns.');
-			});
-		}
+		void this.flushPendingFields().catch((error: unknown) => {
+			console.error('[S3 Sync] Could not save settings:', error);
+			new Notice('Could not save settings.');
+		});
 		super.hide();
+	}
+
+	private async flushPendingFields(): Promise<void> {
+		const flushers = this.pendingFlushers;
+		for (const flush of flushers) {
+			await flush();
+		}
+	}
+
+	private registerBlurSave(
+		component: TextComponent | TextAreaComponent,
+		apply: () => Promise<void>,
+	): void {
+		const run = async (): Promise<void> => {
+			try {
+				await apply();
+			} catch (error) {
+				console.error('[S3 Sync] Could not save setting:', error);
+				new Notice('Could not save settings.');
+			}
+		};
+		component.inputEl.addEventListener('blur', () => {
+			void run();
+		});
+		this.pendingFlushers.push(run);
 	}
 
 	private async applyHiddenPaths(text: TextAreaComponent): Promise<void> {
@@ -67,6 +83,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 	display(): void {
 		const { containerEl } = this;
 		containerEl.empty();
+		this.pendingFlushers = [];
 
 		this.renderConnectionSection(containerEl);
 		this.renderSyncSection(containerEl);
@@ -83,8 +100,10 @@ export class S3SyncSettingTab extends PluginSettingTab {
 				// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal example value
 				text.setPlaceholder('eu-central-1');
 				text.setValue(this.plugin.settings.region);
-				text.onChange(async (value) => {
-					this.plugin.settings.region = value.trim();
+				this.registerBlurSave(text, async () => {
+					const next = text.getValue().trim();
+					if (next === this.plugin.settings.region) return;
+					this.plugin.settings.region = next;
 					await this.plugin.saveSettings();
 				});
 			});
@@ -96,8 +115,10 @@ export class S3SyncSettingTab extends PluginSettingTab {
 				// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal example value
 				text.setPlaceholder('bucket-name');
 				text.setValue(this.plugin.settings.bucket);
-				text.onChange(async (value) => {
-					this.plugin.settings.bucket = value.trim();
+				this.registerBlurSave(text, async () => {
+					const next = text.getValue().trim();
+					if (next === this.plugin.settings.bucket) return;
+					this.plugin.settings.bucket = next;
 					await this.plugin.saveSettings();
 				});
 			});
@@ -108,8 +129,10 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.addText((text) => {
 				text.inputEl.type = 'password';
 				text.setValue(this.plugin.settings.accessKeyId);
-				text.onChange(async (value) => {
-					this.plugin.settings.accessKeyId = value.trim();
+				this.registerBlurSave(text, async () => {
+					const next = text.getValue().trim();
+					if (next === this.plugin.settings.accessKeyId) return;
+					this.plugin.settings.accessKeyId = next;
 					await this.plugin.saveSettings();
 				});
 			});
@@ -120,8 +143,10 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.addText((text) => {
 				text.inputEl.type = 'password';
 				text.setValue(this.plugin.settings.secretAccessKey);
-				text.onChange(async (value) => {
-					this.plugin.settings.secretAccessKey = value.trim();
+				this.registerBlurSave(text, async () => {
+					const next = text.getValue().trim();
+					if (next === this.plugin.settings.secretAccessKey) return;
+					this.plugin.settings.secretAccessKey = next;
 					await this.plugin.saveSettings();
 				});
 			});
@@ -132,6 +157,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.addButton((button) => {
 				button.setButtonText('Test connection');
 				button.onClick(async () => {
+					await this.flushPendingFields();
 					const provider = this.plugin.getS3Provider();
 					if (!provider) {
 						new Notice('S3 provider is not initialized yet.');
@@ -157,6 +183,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.addToggle((toggle) => {
 				toggle.setValue(this.plugin.settings.syncEnabled);
 				toggle.onChange(async (value) => {
+					await this.flushPendingFields();
 					this.plugin.settings.syncEnabled = value;
 					await this.plugin.saveSettings();
 					this.plugin.onSettingsChanged();
@@ -174,6 +201,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.addToggle((toggle) => {
 				toggle.setValue(this.plugin.settings.autoSyncEnabled);
 				toggle.onChange(async (value) => {
+					await this.flushPendingFields();
 					this.plugin.settings.autoSyncEnabled = value;
 					await this.plugin.saveSettings();
 					this.plugin.onSettingsChanged();
@@ -224,15 +252,16 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.addText((text) => {
 				text.setPlaceholder('50');
 				text.setValue(String(this.plugin.settings.protectModifyPercentage));
-				text.onChange(async (value) => {
-					const parsed = Number.parseFloat(value);
+				this.registerBlurSave(text, async () => {
+					const parsed = Number.parseFloat(text.getValue());
 					if (Number.isNaN(parsed)) {
+						text.setValue(String(this.plugin.settings.protectModifyPercentage));
 						return;
 					}
-					this.plugin.settings.protectModifyPercentage = Math.max(
-						0,
-						Math.min(100, parsed),
-					);
+					const clamped = Math.max(0, Math.min(100, parsed));
+					text.setValue(String(clamped));
+					if (clamped === this.plugin.settings.protectModifyPercentage) return;
+					this.plugin.settings.protectModifyPercentage = clamped;
 					await this.plugin.saveSettings();
 				});
 			});
@@ -244,11 +273,16 @@ export class S3SyncSettingTab extends PluginSettingTab {
 				text.setPlaceholder('**/workspace*\n.trash/**');
 				text.setValue(this.plugin.settings.excludePatterns.join('\n'));
 				text.inputEl.rows = 6;
-				text.onChange(async (value) => {
-					this.plugin.settings.excludePatterns = value
+				this.registerBlurSave(text, async () => {
+					const next = text
+						.getValue()
 						.split('\n')
 						.map((p) => p.trim())
 						.filter((p) => p.length > 0);
+					const unchanged = next.length === this.plugin.settings.excludePatterns.length
+						&& next.every((pattern, index) => pattern === this.plugin.settings.excludePatterns[index]);
+					if (unchanged) return;
+					this.plugin.settings.excludePatterns = next;
 					await this.plugin.saveSettings();
 					this.plugin.onSettingsChanged();
 				});
@@ -262,19 +296,10 @@ export class S3SyncSettingTab extends PluginSettingTab {
 				+ 'appear as notes. .git, .trash and the Obsidian config folder can never be added.',
 			)
 			.addTextArea((text) => {
-				this.hiddenPathsField = text;
 				text.setPlaceholder('.claude/**\n.codex/**');
 				text.setValue(this.plugin.settings.includeHiddenPaths.join('\n'));
 				text.inputEl.rows = 4;
-				// Validated on blur rather than per keystroke: a half-typed glob
-				// is not an error, and validating as you type both saves partial
-				// patterns and fires one notice per character.
-				text.inputEl.addEventListener('blur', () => {
-					this.applyHiddenPaths(text).catch((error: unknown) => {
-						console.error('[S3 Sync] Could not save hidden paths:', error);
-						new Notice('Could not save hidden folder patterns.');
-					});
-				});
+				this.registerBlurSave(text, () => this.applyHiddenPaths(text));
 			});
 
 		new Setting(containerEl)
@@ -284,6 +309,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 				button.setWarning();
 				button.setButtonText('Reset sync journal');
 				button.onClick(async () => {
+					await this.flushPendingFields();
 					try {
 						await this.plugin.resetSyncJournal();
 						new Notice('Sync journal reset for the current destination.');
