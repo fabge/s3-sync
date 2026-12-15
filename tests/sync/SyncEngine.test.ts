@@ -21,7 +21,7 @@ import { SyncEngine } from '../../src/sync/SyncEngine';
 import { SyncExecutor } from '../../src/sync/SyncExecutor';
 import { SyncJournal } from '../../src/sync/SyncJournal';
 import { SyncPlan, SyncPlanner } from '../../src/sync/SyncPlanner';
-import { DEFAULT_SETTINGS, S3SyncSettings, SyncPlanItem, SyncResult, VaultLike } from '../../src/types';
+import { ConflictRecord, DEFAULT_SETTINGS, S3SyncSettings, SyncPlanItem, SyncResult, VaultFile, VaultLike } from '../../src/types';
 
 interface MockPlanner {
 	buildPlan: jest.Mock<Promise<SyncPlan>, []>;
@@ -35,6 +35,8 @@ interface MockJournal {
 	getMetadata: jest.Mock<Promise<string | number | boolean | undefined>, [string]>;
 	setMetadata: jest.Mock<Promise<void>, [string, string | number | boolean]>;
 	resetForDestination: jest.Mock<Promise<void>, [string]>;
+	getAllConflicts: jest.Mock<Promise<ConflictRecord[]>, []>;
+	deleteConflict: jest.Mock<Promise<void>, [string]>;
 }
 
 interface MockS3Provider {
@@ -111,7 +113,12 @@ function createSyncResult(overrides: Partial<SyncResult> = {}): SyncResult {
 function createEngineContext(overrides: Partial<S3SyncSettings> = {}): EngineContext {
 	// SyncEngine only forwards the vault port to planner and executor, both
 	// of which are mocked here, so an empty port stub is enough.
-	const app = { configDir: '.obsidian' } as unknown as VaultLike;
+	const app = {
+		configDir: '.obsidian',
+		getAbstractFileByPath: jest.fn().mockResolvedValue(null),
+		trashFile: jest.fn().mockResolvedValue(undefined),
+		rename: jest.fn().mockResolvedValue(undefined),
+	} as unknown as VaultLike;
 	const s3Provider: MockS3Provider = { kind: 's3-provider' };
 	const settings = createSettings(overrides);
 	const journal: MockJournal = {
@@ -126,6 +133,8 @@ function createEngineContext(overrides: Partial<S3SyncSettings> = {}): EngineCon
 		}),
 		setMetadata: jest.fn().mockResolvedValue(undefined),
 		resetForDestination: jest.fn().mockResolvedValue(undefined),
+		getAllConflicts: jest.fn().mockResolvedValue([]),
+		deleteConflict: jest.fn().mockResolvedValue(undefined),
 	};
 	const planner: MockPlanner = {
 		buildPlan: jest.fn().mockResolvedValue(createPlan()),
@@ -524,6 +533,60 @@ describe('SyncEngine', () => {
 				resetDeferred.resolve(undefined);
 				await resetPromise;
 				expect(context.engine.isInProgress()).toBe(false);
+			});
+		});
+
+		describe('resolveAllConflicts', () => {
+			it('keeps remote copies, trashes local copies, and clears conflict records', async () => {
+				const context = createEngineContext();
+				const localCopy: VaultFile = { path: 'notes/LOCAL_a.md', stat: { mtime: 1, size: 5 } };
+				const remoteCopy: VaultFile = { path: 'notes/REMOTE_a.md', stat: { mtime: 2, size: 6 } };
+				const files = new Map<string, VaultFile>([
+					[localCopy.path, localCopy],
+					[remoteCopy.path, remoteCopy],
+				]);
+				jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
+				context.journal.getAllConflicts.mockResolvedValue([
+					{
+						path: 'notes/a.md',
+						mode: 'both',
+						localArtifactPath: 'notes/LOCAL_a.md',
+						remoteArtifactPath: 'notes/REMOTE_a.md',
+					},
+				]);
+
+				const resolved = await context.engine.resolveAllConflicts('remote');
+
+				expect(resolved).toBe(1);
+				expect(context.app.trashFile).toHaveBeenCalledWith(localCopy);
+				expect(context.app.rename).toHaveBeenCalledWith(remoteCopy, 'notes/a.md');
+				expect(context.journal.deleteConflict).toHaveBeenCalledWith('notes/a.md');
+			});
+
+			it('keeps local copies, trashes remote copies, and retains conflict record so next sync uploads', async () => {
+				const context = createEngineContext();
+				const localCopy: VaultFile = { path: 'notes/LOCAL_a.md', stat: { mtime: 1, size: 5 } };
+				const remoteCopy: VaultFile = { path: 'notes/REMOTE_a.md', stat: { mtime: 2, size: 6 } };
+				const files = new Map<string, VaultFile>([
+					[localCopy.path, localCopy],
+					[remoteCopy.path, remoteCopy],
+				]);
+				jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
+				context.journal.getAllConflicts.mockResolvedValue([
+					{
+						path: 'notes/a.md',
+						mode: 'both',
+						localArtifactPath: 'notes/LOCAL_a.md',
+						remoteArtifactPath: 'notes/REMOTE_a.md',
+					},
+				]);
+
+				const resolved = await context.engine.resolveAllConflicts('local');
+
+				expect(resolved).toBe(1);
+				expect(context.app.trashFile).toHaveBeenCalledWith(remoteCopy);
+				expect(context.app.rename).toHaveBeenCalledWith(localCopy, 'notes/a.md');
+				expect(context.journal.deleteConflict).not.toHaveBeenCalled();
 			});
 		});
 	});

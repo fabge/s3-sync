@@ -8,7 +8,7 @@ import { createObsidianVault } from './vault/ObsidianVault';
 import { validateHiddenPatterns } from './vault/hiddenPaths';
 import { SyncEngine } from './sync/SyncEngine';
 import { SyncScheduler, SyncTriggerSource } from './sync/SyncScheduler';
-import { SyncConflictModal } from './sync/SyncConflictModal';
+import { ConflictResolutionChoice, SyncConflictModal } from './sync/SyncConflictModal';
 import { generateUuid } from './utils/sha256';
 
 interface PersistedPluginData extends Partial<S3SyncSettings> {
@@ -51,9 +51,15 @@ export default class S3SyncPlugin extends Plugin {
 		await this.loadSettings();
 
 		this.s3Provider = new S3Provider(this.settings);
-		this.conflictModal = new SyncConflictModal(this.app, () => {
-			void this.triggerManualSync();
-		});
+		this.conflictModal = new SyncConflictModal(
+			this.app,
+			() => {
+				void this.triggerManualSync();
+			},
+			(choice) => {
+				void this.resolveAllConflicts(choice);
+			},
+		);
 		if (!Platform.isMobile) {
 			this.statusBar = new StatusBar(this, () => {
 				if (this.lastConflicts.length > 0) {
@@ -347,6 +353,25 @@ export default class S3SyncPlugin extends Plugin {
 		new Notice(
 			`Sync completed: ${filesSynced} file(s) changed — ${result.filesUploaded} uploaded, ${result.filesDownloaded} downloaded, ${result.filesDeleted} deleted`,
 		);
+	}
+
+	async resolveAllConflicts(choice: ConflictResolutionChoice): Promise<void> {
+		if (!this.syncEngine) {
+			new Notice('Sync engine is not initialized yet.');
+			return;
+		}
+
+		try {
+			const count = await this.syncEngine.resolveAllConflicts(choice);
+			this.lastConflicts = this.syncJournal
+				? (await this.syncJournal.getAllConflicts()).map((c) => c.path)
+				: [];
+			this.updateStatusBarFromSettings();
+			new Notice(`Resolved ${count} conflict(s) keeping ${choice}. Syncing…`);
+			await this.triggerManualSync();
+		} catch (error) {
+			new Notice(error instanceof Error ? error.message : 'Failed to resolve conflicts.');
+		}
 	}
 
 	async resetSyncJournal(): Promise<void> {

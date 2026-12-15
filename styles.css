@@ -38,7 +38,8 @@
 
 .s3-sync-conflict-actions {
 	display: flex;
-	gap: 0.75em;
+	flex-wrap: wrap;
+	gap: 0.5em;
 	justify-content: flex-end;
 	margin-top: 1em;
 }

@@ -1,10 +1,16 @@
 import { App, Modal } from 'obsidian';
 
-/** Lists unresolved conflicts and gives the user a direct way to retry sync. */
+export type ConflictResolutionChoice = 'remote' | 'local';
+
+/** Lists unresolved conflicts and gives the user bulk resolution or retry actions. */
 export class SyncConflictModal extends Modal {
 	private conflicts: string[] = [];
 
-	constructor(app: App, private onSyncAgain: () => void) {
+	constructor(
+		app: App,
+		private onSyncAgain: () => void,
+		private onResolveAll: (choice: ConflictResolutionChoice) => void,
+	) {
 		super(app);
 	}
 
@@ -32,10 +38,20 @@ export class SyncConflictModal extends Modal {
 
 		this.contentEl.createEl('p', {
 			// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal artifact prefixes
-			text: 'Conflict copies are saved beside each file as LOCAL_ and/or REMOTE_. Put the version you want at the original path, delete the LOCAL_/REMOTE_ copies, then sync again.',
+			text: 'Conflict copies are saved beside each file as LOCAL_ and/or REMOTE_. Put the version you want at the original path, delete the LOCAL_/REMOTE_ copies, then sync again — or bulk-resolve below (discarded copies are moved to trash).',
 		});
 
 		const actions = this.contentEl.createDiv({ cls: 's3-sync-conflict-actions' });
+		const keepRemoteButton = actions.createEl('button', { text: 'Keep all remote' });
+		keepRemoteButton.addEventListener('click', () => {
+			this.close();
+			this.onResolveAll('remote');
+		});
+		const keepLocalButton = actions.createEl('button', { text: 'Keep all local' });
+		keepLocalButton.addEventListener('click', () => {
+			this.close();
+			this.onResolveAll('local');
+		});
 		const syncButton = actions.createEl('button', { cls: 'mod-cta', text: 'Sync again' });
 		syncButton.addEventListener('click', () => {
 			this.close();

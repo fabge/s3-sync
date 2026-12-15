@@ -8,6 +8,7 @@ import {
 	SyncResult,
 	VaultLike,
 } from '../types';
+import { isVaultFile } from '../vault/entries';
 import { S3Provider } from '../storage/S3Provider';
 import { SyncJournal } from './SyncJournal';
 import { SyncPlanner } from './SyncPlanner';
@@ -130,6 +131,53 @@ export class SyncEngine {
 				'resetting sync journal for the current destination',
 				() => this.journal.resetForDestination(fingerprint),
 			);
+		} finally {
+			this.isSyncing = false;
+		}
+	}
+
+	async resolveAllConflicts(choice: 'remote' | 'local'): Promise<number> {
+		if (this.isSyncing) {
+			throw new Error('Cannot resolve conflicts while a sync is in progress.');
+		}
+
+		this.isSyncing = true;
+		try {
+			const conflicts = await this.journal.getAllConflicts();
+			let resolved = 0;
+
+			for (const conflict of conflicts) {
+				const winnerPath = choice === 'remote' ? conflict.remoteArtifactPath : conflict.localArtifactPath;
+				const loserPath = choice === 'remote' ? conflict.localArtifactPath : conflict.remoteArtifactPath;
+
+				if (loserPath) {
+					const loser = await this.vault.getAbstractFileByPath(loserPath);
+					if (isVaultFile(loser)) {
+						await this.vault.trashFile(loser);
+					}
+				}
+
+				if (winnerPath) {
+					const winner = await this.vault.getAbstractFileByPath(winnerPath);
+					if (isVaultFile(winner)) {
+						const existing = await this.vault.getAbstractFileByPath(conflict.path);
+						if (isVaultFile(existing)) {
+							await this.vault.trashFile(existing);
+						}
+						await this.vault.rename(winner, conflict.path);
+					}
+				}
+
+				// For 'remote', clearing the conflict record lets the next sync adopt
+				// the already-identical file instead of needlessly re-uploading it.
+				if (choice === 'remote') {
+					await this.journal.deleteConflict(conflict.path);
+				}
+
+				resolved++;
+			}
+
+			return resolved;
 		} finally {
 			this.isSyncing = false;
 		}
