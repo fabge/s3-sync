@@ -5,6 +5,7 @@
 	},
 	"include": [
 		"src/**/*.ts",
+		"cli/**/*.ts",
 		"tests/**/*.ts"
 	]
 }

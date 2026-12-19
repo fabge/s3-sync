@@ -6,9 +6,6 @@
  * - `L+ / R+` — new (no baseline record exists)
  * - `L= / R=` — unchanged (matches baseline fingerprint/mtime)
  * - `LΔ / RΔ` — modified (differs from baseline)
- *
- * The Cartesian product of these states plus the conflict flag fully determines
- * the action with no further I/O.
  */
 
 import {
@@ -19,11 +16,10 @@ import {
 } from '../types';
 
 export function decide(input: DecisionInput): SyncPlanItem {
-	if (input.hasUnresolvedConflict) {
+	if (input.conflictMode !== undefined) {
 		return decideConflictMode(input);
 	}
 
-	// Without a baseline, whichever side exists classifies as new ('+').
 	if (input.local === 'L+' || input.remote === 'R+') {
 		return decideNoBaseline(input);
 	}
@@ -32,25 +28,44 @@ export function decide(input: DecisionInput): SyncPlanItem {
 }
 
 /**
- * Mode 1 — unresolved conflict. While artifacts remain the user hasn't merged;
- * once they're gone, which side still exists decides the follow-up. The plugin
- * itself renames the original away while a conflict is open, so a missing
- * original is never treated as intent to delete — the remote copy is restored
- * instead, and the user can delete the restored file if that's what they meant.
+ * Mode 1 — unresolved conflict.
  *
- * | Local original | Artifacts present | Action             |
- * |----------------|-------------------|--------------------|
- * | any            | yes               | skip               |
- * | exists         | no                | upload (resolved)  |
- * | absent + R exists | no             | download (restore) |
- * | absent + R absent | no             | forget             |
+ * - `local-only` (local edited, remote deleted) keeps the local file in place
+ *   with no artifact file; it stays skipped until the user resolves it in the
+ *   conflict modal or deletes the local file (which resolves to `forget`).
+ * - `both` and `remote-only` write a `REMOTE_<file>` sibling while leaving the
+ *   local file untouched in place. While `REMOTE_<file>` exists, sync skips the
+ *   path. Once the user deletes `REMOTE_<file>`:
+ *   - if the local file exists and matches remote → `adopt`
+ *   - if the local file exists and differs → `upload`
+ *   - if local is absent and remote exists → `download` (safe restore)
+ *   - if both absent → `forget`
  */
 function decideConflictMode(input: DecisionInput): SyncPlanItem {
+	if (input.conflictMode === 'local-only') {
+		if (input.local === 'L0' && input.remote === 'R0') {
+			return plan(input.path, 'forget');
+		}
+		return plan(input.path, 'skip');
+	}
+
+	// App was killed before finishing the REMOTE_ file write: re-run conflict
+	// even if a partial REMOTE_ file exists, never treat it as user-resolved.
+	if (input.conflictArtifactIncomplete && input.conflictMode) {
+		if (input.remote === 'R0') {
+			return input.local === 'L0' ? plan(input.path, 'forget') : planConflict(input.path, 'local-only');
+		}
+		return planConflict(input.path, input.conflictMode);
+	}
+
 	if (input.hasConflictArtifacts) {
 		return plan(input.path, 'skip');
 	}
 
 	if (input.local !== 'L0') {
+		if (input.remote !== 'R0' && fingerprintsMatch(input)) {
+			return plan(input.path, 'adopt');
+		}
 		return plan(input.path, 'upload');
 	}
 
@@ -61,16 +76,6 @@ function decideConflictMode(input: DecisionInput): SyncPlanItem {
 	return plan(input.path, 'forget');
 }
 
-/**
- * Mode 2 — no baseline (first sync). Compare existence only; when both sides
- * exist, fall back to fingerprint: identical → adopt, differing → conflict(both).
- *
- * | Local | Remote | Action                                    |
- * |-------|--------|-------------------------------------------|
- * | L+    | R0     | upload                                    |
- * | L0    | R+     | download                                  |
- * | L+    | R+     | adopt (same fingerprint) / conflict(both) |
- */
 function decideNoBaseline(input: DecisionInput): SyncPlanItem {
 	const { local, remote, path } = input;
 
@@ -92,23 +97,6 @@ function decideNoBaseline(input: DecisionInput): SyncPlanItem {
 	return plan(path, 'skip');
 }
 
-/**
- * Mode 3 — baseline exists. The baseline reveals which side diverged;
- * asymmetric changes propagate, edit/delete asymmetries become conflicts so
- * no data is silently lost.
- *
- * | Local | Remote | Action                                            |
- * |-------|--------|---------------------------------------------------|
- * | L=    | R=     | skip                                              |
- * | LΔ    | R=     | upload                                            |
- * | L=    | RΔ     | download                                          |
- * | LΔ    | RΔ     | adopt (same fingerprint) / conflict(both)         |
- * | L0    | R=     | delete-remote                                     |
- * | L=    | R0     | delete-local                                      |
- * | L0    | R0     | forget                                            |
- * | LΔ    | R0     | conflict(local-only) — local edited, remote gone  |
- * | L0    | RΔ     | conflict(remote-only) — remote edited, local gone |
- */
 function decideWithBaseline(input: DecisionInput): SyncPlanItem {
 	const { local, remote, path } = input;
 

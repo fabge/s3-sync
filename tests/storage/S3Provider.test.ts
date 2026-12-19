@@ -44,7 +44,7 @@ describe('S3Provider', () => {
 		const call = requestFn.mock.calls[0]![0];
 		expect(call.method).toBe('PUT');
 		expect(call.url).toBe('https://test-bucket.s3.eu-central-1.amazonaws.com/vault/test.md');
-		expect(call.contentType).toBe('application/octet-stream');
+		expect(call.contentType).toBe('text/markdown; charset=utf-8');
 		expect(call.headers?.['if-match']).toBe('"abc123"');
 		expect(call.headers?.['if-none-match']).toBe('*');
 		expect(call.headers?.['x-amz-meta-obsidian-fingerprint']).toBe('sha256:deadbeef');
@@ -181,5 +181,61 @@ describe('S3Provider', () => {
 		await provider.testConnection();
 
 		expect(requestFn.mock.calls[0]![0].url).toBe('https://test-bucket.s3.cn-north-1.amazonaws.com.cn/');
+	});
+
+	it('scopes listObjects and object operations to the configured prefix', async () => {
+		const listXml = '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>notes/a.md</Key><ETag>"e1"</ETag></Contents></ListBucketResult>';
+		const requestFn = jest.fn<Promise<RequestUrlResponse>, [RequestUrlParam]>()
+			.mockResolvedValueOnce(makeResponse(200, { text: listXml }))
+			.mockResolvedValueOnce(makeResponse(200, { headers: { ETag: '"e2"' } }));
+		const provider = new S3Provider(createSettings({ prefix: '/notes/' }), { requestFn });
+
+		await provider.listObjects();
+		await provider.uploadFile('a.md', new Uint8Array([1]));
+
+		expect(requestFn.mock.calls[0]![0].url).toContain('prefix=notes%2F');
+		expect(requestFn.mock.calls[1]![0].url).toBe('https://test-bucket.s3.eu-central-1.amazonaws.com/notes/a.md');
+	});
+
+	it('copies objects server-side with conditional headers and metadata', async () => {
+		const copyXml = '<CopyObjectResult><ETag>"copied-etag"</ETag></CopyObjectResult>';
+		const requestFn = jest.fn<Promise<RequestUrlResponse>, [RequestUrlParam]>()
+			.mockResolvedValue(makeResponse(200, { text: copyXml }));
+		const provider = new S3Provider(createSettings({ prefix: 'vault' }), { requestFn });
+
+		const etag = await provider.copyObject('old.md', 'new.md', {
+			copySourceIfMatch: 'src-etag',
+			ifNoneMatch: '*',
+			metadata: { 'obsidian-fingerprint': 'sha256:abc' },
+		});
+
+		const call = requestFn.mock.calls[0]![0];
+		expect(call.method).toBe('PUT');
+		expect(call.url).toBe('https://test-bucket.s3.eu-central-1.amazonaws.com/vault/new.md');
+		expect(call.headers?.['x-amz-copy-source']).toBe('/test-bucket/vault/old.md');
+		expect(call.headers?.['x-amz-copy-source-if-match']).toBe('"src-etag"');
+		expect(call.headers?.['if-none-match']).toBe('*');
+		expect(call.headers?.['x-amz-metadata-directive']).toBe('REPLACE');
+		expect(call.headers?.['x-amz-meta-obsidian-fingerprint']).toBe('sha256:abc');
+		expect(etag).toBe('copied-etag');
+	});
+
+	it('rejects S3 CopyObject 200 OK responses containing an XML Error body', async () => {
+		const errorXml = '<?xml version="1.0"?><Error><Code>InternalError</Code><Message>Copy failed</Message></Error>';
+		const requestFn = jest.fn<Promise<RequestUrlResponse>, [RequestUrlParam]>()
+			.mockResolvedValue(makeResponse(200, { text: errorXml }));
+		const provider = new S3Provider(createSettings(), { requestFn });
+
+		await expect(provider.copyObject('old.md', 'new.md')).rejects.toThrow(/Copy failed/);
+	});
+
+	it('rejects malformed CopyObject responses missing CopyObjectResult or ETag', async () => {
+		const requestFn = jest.fn<Promise<RequestUrlResponse>, [RequestUrlParam]>()
+			.mockResolvedValueOnce(makeResponse(200, { text: '<CopyObjectResult></CopyObjectResult>' }))
+			.mockResolvedValueOnce(makeResponse(200, { text: '' }));
+		const provider = new S3Provider(createSettings(), { requestFn });
+
+		await expect(provider.copyObject('old.md', 'new.md')).rejects.toThrow(/missing ETag/i);
+		await expect(provider.copyObject('old.md', 'new.md')).rejects.toThrow(/CopyObject/i);
 	});
 });

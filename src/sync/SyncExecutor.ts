@@ -6,8 +6,8 @@ import {
 	SyncAction,
 	SyncError,
 	SyncPlanItem,
-	SyncResult,
 	SyncProgressCallback,
+	SyncResult,
 	SyncStateRecord,
 	VaultEntry,
 	VaultFile,
@@ -19,12 +19,7 @@ import { fingerprint } from '../utils/fingerprint';
 import { S3Provider } from '../storage/S3Provider';
 import { SyncJournal } from './SyncJournal';
 
-// 4 hides S3 round-trip latency while staying within typical browser
-// connection-pool limits (~6/host) and avoiding large-binary memory spikes.
 const MAX_CONCURRENCY = 4;
-
-// Tolerate transient failures but stop a credential-loss cascade from
-// retrying every remaining item.
 const MAX_ERRORS = 3;
 
 export class SyncExecutor {
@@ -48,7 +43,6 @@ export class SyncExecutor {
 		let completed = 0;
 		let planIndex = 0;
 		const inFlight = new Set<Promise<void>>();
-		// A failing UI callback must not abort execution while items are still in flight.
 		const reportProgress = (): void => {
 			try {
 				onProgress?.({ phase: 'syncing', completed, total: plan.length });
@@ -57,39 +51,42 @@ export class SyncExecutor {
 			}
 		};
 
-		if (plan.length > 0) reportProgress();
-		while (planIndex < plan.length || inFlight.size > 0) {
-			while (
-				inFlight.size < MAX_CONCURRENCY &&
-				planIndex < plan.length &&
-				errorCount < MAX_ERRORS
-			) {
-				const item = plan[planIndex]!;
-				planIndex++;
+		const runLoop = async (): Promise<void> => {
+			if (plan.length > 0) reportProgress();
+			while (planIndex < plan.length || inFlight.size > 0) {
+				while (
+					inFlight.size < MAX_CONCURRENCY &&
+					planIndex < plan.length &&
+					errorCount < MAX_ERRORS
+				) {
+					const item = plan[planIndex]!;
+					planIndex++;
 
-				const promise = this.executeItem(item, result)
-					.catch((error: unknown) => {
-						errorCount++;
-						result.errors.push(this.toSyncError(item.path, item.action, error));
-					})
-					.finally(() => {
-						completed++;
-						inFlight.delete(promise);
-						reportProgress();
-					});
+					const promise = this.executeItem(item, result)
+						.catch((error: unknown) => {
+							errorCount++;
+							result.errors.push(this.toSyncError(item.path, item.action, error));
+						})
+						.finally(() => {
+							completed++;
+							inFlight.delete(promise);
+							reportProgress();
+						});
 
-				inFlight.add(promise);
+					inFlight.add(promise);
+				}
+
+				if (inFlight.size > 0) {
+					await Promise.race(inFlight);
+				} else {
+					break;
+				}
 			}
+		};
 
-			if (inFlight.size > 0) {
-				await Promise.race(inFlight);
-			} else {
-				// Inner loop blocked by the error threshold and nothing in flight — done.
-				break;
-			}
-		}
+		await this.journal.withBatch(runLoop);
 
-		result.conflicts = (await this.journal.getAllConflicts()).map((c) => c.path);
+		result.conflicts = await this.journal.getAllConflicts();
 		result.completedAt = Date.now();
 		return result;
 	}
@@ -115,6 +112,11 @@ export class SyncExecutor {
 				await this.executeDeleteRemote(item);
 				result.filesDeleted++;
 				break;
+			case 'rename-remote':
+				await this.executeRenameRemote(item);
+				result.filesUploaded++;
+				result.filesDeleted++;
+				break;
 			case 'conflict':
 				await this.executeConflict(item);
 				break;
@@ -126,31 +128,33 @@ export class SyncExecutor {
 		}
 	}
 
-	/** Adopt records "both sides identical" — re-verify neither side moved since planning. */
+	/** Record baseline for already-identical files without redundant HEAD/re-hash. */
 	private async executeAdopt(item: SyncPlanItem): Promise<void> {
-		const head = await this.s3Provider.headObject(item.path);
-		if (!head) {
-			throw new Error(`Remote file disappeared during adopt: ${item.path}`);
-		}
-		if (item.expectedRemoteEtag !== undefined && head.etag !== item.expectedRemoteEtag) {
-			throw new Error(`Remote file ${item.path} changed since planning. Skipping adopt.`);
-		}
-
-		const localFile = await this.vault.getAbstractFileByPath(item.path);
+		const localPath = item.localPath ?? item.path;
+		const localFile = await this.vault.getAbstractFileByPath(localPath);
 		this.assertLocalUnchanged(item, 'adopt', localFile);
 		if (!isVaultFile(localFile)) {
 			throw new Error(`Local file disappeared during adopt: ${item.path}`);
 		}
 
-		const localContent = await readVaultFile(this.vault, localFile);
-		const contentFingerprint = await fingerprint(localContent);
+		let etag = item.expectedRemoteEtag;
+		if (!etag) {
+			const head = await this.s3Provider.headObject(item.remoteKey ?? item.path);
+			if (!head) {
+				throw new Error(`Remote file disappeared during adopt: ${item.path}`);
+			}
+			etag = head.etag;
+		}
+
+		const contentFingerprint = item.localFingerprint
+			?? await fingerprint(await readVaultFile(this.vault, localFile));
 
 		const record: SyncStateRecord = {
 			path: item.path,
 			contentFingerprint,
 			localMtime: localFile.stat.mtime,
 			localSize: localFile.stat.size,
-			remoteEtag: head.etag,
+			remoteEtag: etag,
 		};
 
 		await this.journal.setStateRecord(record);
@@ -159,7 +163,8 @@ export class SyncExecutor {
 
 	/** Conditional headers guard create-only / update-only uploads. */
 	private async executeUpload(item: SyncPlanItem): Promise<void> {
-		const file = await this.vault.getAbstractFileByPath(item.path);
+		const localPath = item.localPath ?? item.path;
+		const file = await this.vault.getAbstractFileByPath(localPath);
 		if (!isVaultFile(file)) {
 			throw new Error(`File not found for upload: ${item.path}`);
 		}
@@ -169,17 +174,22 @@ export class SyncExecutor {
 		const localSize = file.stat.size;
 		const content = await readVaultFile(this.vault, file);
 		const contentFingerprint = await fingerprint(content);
+
+		// If the remote object was stored under a legacy NFD key, write canonical NFC
+		// and clean up the old NFD key after upload succeeds.
+		const replacingLegacyNfdKey = item.remoteKey !== undefined && item.remoteKey !== item.path;
 		const etag = await this.s3Provider.uploadFile(item.path, content, {
-			ifMatch: item.expectRemoteAbsent ? undefined : item.expectedRemoteEtag,
-			ifNoneMatch: item.expectRemoteAbsent ? '*' : undefined,
+			ifMatch: (item.expectRemoteAbsent || replacingLegacyNfdKey) ? undefined : item.expectedRemoteEtag,
+			ifNoneMatch: (item.expectRemoteAbsent || replacingLegacyNfdKey) ? '*' : undefined,
 			metadata: {
 				'obsidian-fingerprint': contentFingerprint,
 			},
 		});
 
-		// Always record the uploaded snapshot even if the user edited the file
-		// mid-upload: the next sync will then see R= and LΔ and cleanly upload
-		// the newer edit instead of declaring a false conflict against our own upload.
+		if (replacingLegacyNfdKey && item.remoteKey) {
+			await this.s3Provider.deleteFile(item.remoteKey, item.expectedRemoteEtag);
+		}
+
 		const record: SyncStateRecord = {
 			path: item.path,
 			contentFingerprint,
@@ -193,14 +203,16 @@ export class SyncExecutor {
 	}
 
 	private async executeDownload(item: SyncPlanItem): Promise<void> {
-		const downloaded = await this.s3Provider.downloadFileWithMetadata(item.path);
+		const downloaded = item.prefetchedRemote
+			?? await this.s3Provider.downloadFileWithMetadata(item.remoteKey ?? item.path);
 		if (!downloaded) {
 			throw new Error(`Remote file disappeared during sync: ${item.path}`);
 		}
 
-		const existing = await this.vault.getAbstractFileByPath(item.path);
+		const localPath = item.localPath ?? item.path;
+		const existing = await this.vault.getAbstractFileByPath(localPath);
 		this.assertLocalUnchanged(item, 'download', existing);
-		const localFile = await this.writeLocalFile(item.path, downloaded.content, existing);
+		const localFile = await this.writeLocalFile(localPath, downloaded.content, existing);
 
 		const record: SyncStateRecord = {
 			path: item.path,
@@ -215,7 +227,8 @@ export class SyncExecutor {
 	}
 
 	private async executeDeleteLocal(item: SyncPlanItem): Promise<void> {
-		const file = await this.vault.getAbstractFileByPath(item.path);
+		const localPath = item.localPath ?? item.path;
+		const file = await this.vault.getAbstractFileByPath(localPath);
 		if (isVaultFile(file)) {
 			this.assertLocalUnchanged(item, 'delete', file);
 			await this.vault.trashFile(file);
@@ -225,57 +238,112 @@ export class SyncExecutor {
 		await this.journal.deleteConflict(item.path);
 	}
 
-	/** Abort remote deletes when the planned ETag no longer matches. */
 	private async executeDeleteRemote(item: SyncPlanItem): Promise<void> {
-		await this.s3Provider.deleteFile(item.path, item.expectedRemoteEtag);
+		await this.s3Provider.deleteFile(item.remoteKey ?? item.path, item.expectedRemoteEtag);
 		await this.journal.deleteStateRecord(item.path);
 		await this.journal.deleteConflict(item.path);
 	}
 
-	/** Create conflict artifacts; the conflict record blocks sync until the user removes them. */
+	/** Server-side copy + conditional delete of old key for local renames. */
+	private async executeRenameRemote(item: SyncPlanItem): Promise<void> {
+		const sourcePath = item.renameFromPath;
+		const sourceKey = item.renameFromRemoteKey ?? sourcePath;
+		if (!sourcePath || !sourceKey) {
+			throw new Error(`Missing rename source for ${item.path}`);
+		}
+
+		const localPath = item.localPath ?? item.path;
+		const file = await this.vault.getAbstractFileByPath(localPath);
+		if (!isVaultFile(file)) {
+			throw new Error(`File not found for rename: ${item.path}`);
+		}
+		this.assertLocalUnchanged(item, 'rename', file);
+
+		const contentFingerprint = item.localFingerprint
+			?? await fingerprint(await readVaultFile(this.vault, file));
+
+		const etag = await this.s3Provider.copyObject(sourceKey, item.path, {
+			copySourceIfMatch: item.renameFromEtag,
+			ifNoneMatch: '*',
+			metadata: {
+				'obsidian-fingerprint': contentFingerprint,
+			},
+		});
+
+		await this.s3Provider.deleteFile(sourceKey, item.renameFromEtag);
+
+		await this.journal.deleteStateRecord(sourcePath);
+		await this.journal.deleteConflict(sourcePath);
+		await this.journal.setStateRecord({
+			path: item.path,
+			contentFingerprint,
+			localMtime: file.stat.mtime,
+			localSize: file.stat.size,
+			remoteEtag: etag,
+		});
+		await this.journal.deleteConflict(item.path);
+	}
+
+	/**
+	 * Non-destructive conflict handling:
+	 * - Local file stays untouched at its original path (no broken wikilinks or closed tabs).
+	 * - For `both` and `remote-only`, the remote version is saved beside it as `REMOTE_<file>`.
+	 * - For `local-only`, the local file stays in place and the conflict is resolved via the modal.
+	 */
 	private async executeConflict(item: SyncPlanItem): Promise<void> {
 		const mode: ConflictMode = item.conflictMode ?? 'both';
 		const segments = pathSegments(item.path);
 		const fileName = segments[segments.length - 1] ?? item.path;
 		const dir = segments.slice(0, -1).join('/');
-		const localArtifactPath = dir ? `${dir}/LOCAL_${fileName}` : `LOCAL_${fileName}`;
 		const remoteArtifactPath = dir ? `${dir}/REMOTE_${fileName}` : `REMOTE_${fileName}`;
 
-		let originalFile: VaultFile | null = null;
 		if (mode === 'both' || mode === 'local-only') {
-			const file = await this.vault.getAbstractFileByPath(item.path);
+			const localPath = item.localPath ?? item.path;
+			const file = await this.vault.getAbstractFileByPath(localPath);
 			this.assertLocalUnchanged(item, 'conflict', file);
 			if (!isVaultFile(file)) {
 				throw new Error(`File not found for conflict: ${item.path}`);
 			}
-			const existingLocalArtifact = await this.vault.getAbstractFileByPath(localArtifactPath);
-			if (existingLocalArtifact) {
-				throw new Error(`Conflict artifact already exists: ${localArtifactPath}`);
-			}
-			originalFile = file;
 		}
 
-		let wroteRemoteArtifact = false;
+		let downloaded: Awaited<ReturnType<S3Provider['downloadFileWithMetadata']>> = null;
+		let remoteEtag = item.expectedRemoteEtag;
+		let remoteFingerprint: string | undefined;
+
 		if (mode === 'both' || mode === 'remote-only') {
-			const downloaded = await this.s3Provider.downloadFileWithMetadata(item.path);
+			downloaded = item.prefetchedRemote
+				?? await this.s3Provider.downloadFileWithMetadata(item.remoteKey ?? item.path);
 			if (downloaded) {
-				await this.writeLocalFile(remoteArtifactPath, downloaded.content);
-				wroteRemoteArtifact = true;
+				remoteEtag = downloaded.etag;
+				remoteFingerprint = downloaded.fingerprint ?? await fingerprint(downloaded.content);
 			}
 		}
 
-		// Persist the record before displacing the original: a crash after the
-		// rename but before the record would leave artifacts the next sync
-		// treats as ordinary files.
-		await this.journal.setConflict({
+		// Two-phase conflict commit: persist `artifactWritten: false` BEFORE writing
+		// REMOTE_ to disk, then flip to `true` afterwards. A crash in between leaves
+		// `artifactWritten: false` so the next sync re-runs the conflict instead of
+		// treating the missing/partial REMOTE_ file as user-resolved.
+		const record = {
 			path: item.path,
 			mode,
-			localArtifactPath: originalFile ? localArtifactPath : undefined,
-			remoteArtifactPath: wroteRemoteArtifact ? remoteArtifactPath : undefined,
-		});
+			remoteArtifactPath: downloaded ? remoteArtifactPath : undefined,
+			artifactWritten: downloaded ? false : undefined,
+			remoteEtag,
+			remoteFingerprint,
+		};
+		await this.journal.setConflict(record);
 
-		if (originalFile) {
-			await this.vault.rename(originalFile, localArtifactPath);
+		if (downloaded) {
+			try {
+				await this.writeLocalFile(remoteArtifactPath, downloaded.content);
+			} catch (error) {
+				await this.journal.deleteConflict(item.path);
+				throw error;
+			}
+			await this.journal.setConflict({
+				...record,
+				artifactWritten: true,
+			});
 		}
 	}
 
@@ -327,17 +395,11 @@ export class SyncExecutor {
 		}
 	}
 
-	/**
-	 * Takes the entry the caller already looked up. For hidden paths every
-	 * lookup is a real adapter stat, so re-fetching here cost 2-3 duplicate
-	 * round-trips per plan item.
-	 */
 	private assertLocalUnchanged(
 		item: SyncPlanItem,
 		operation: string,
 		file: VaultEntry | null,
 	): void {
-
 		if (item.expectLocalAbsent) {
 			if (isVaultFile(file)) {
 				throw new Error(`Local file ${item.path} appeared since planning. Skipping ${operation}.`);

@@ -53,6 +53,7 @@ interface LocalSnapshotLike {
 }
 
 interface RemoteSnapshotLike {
+	relativeKey: string;
 	objectInfo: S3ObjectInfo;
 	head?: S3HeadResult;
 }
@@ -113,7 +114,6 @@ function createConflictRecord(overrides: Partial<ConflictRecord> = {}): Conflict
 	return {
 		path: 'note.md',
 		mode: 'both',
-		localArtifactPath: 'LOCAL_note.md',
 		remoteArtifactPath: 'REMOTE_note.md',
 		...overrides,
 	};
@@ -204,6 +204,8 @@ describe('SyncPlanner', () => {
 			createFolder: (path) => vault.createFolder(path),
 			rename: (entry, newPath) => vault.rename(entry as unknown as TFile, newPath),
 			trashFile: () => Promise.resolve(),
+			readPluginFile: () => Promise.resolve(null),
+			writePluginFile: () => Promise.resolve(),
 		};
 
 		s3Provider = {
@@ -372,7 +374,7 @@ describe('SyncPlanner', () => {
 				createConflictRecord({ path: 'conflicted.md', mode: 'local-only' }),
 			]);
 			mockedDecide.mockImplementation((input) => {
-				expect(input.hasUnresolvedConflict).toBe(true);
+				expect(input.conflictMode).toBe('local-only');
 				return {
 					path: input.path,
 					action: 'conflict',
@@ -479,7 +481,6 @@ describe('SyncPlanner', () => {
 	describe('discoverState', () => {
 		it('excludes recorded conflict artifacts and hidden remotes, and attaches journal state', async () => {
 			addVaultFile('dir/note.md');
-			addVaultFile('dir/LOCAL_note.md');
 			addVaultFile('dir/REMOTE_note.md');
 			s3Provider.listObjects.mockResolvedValue([
 				createRemoteObject({ key: 'dir/note.md', etag: '"remote-etag"' }),
@@ -491,7 +492,6 @@ describe('SyncPlanner', () => {
 			journal.getAllConflicts.mockResolvedValue([
 				createConflictRecord({
 					path: 'dir/note.md',
-					localArtifactPath: 'dir/LOCAL_note.md',
 					remoteArtifactPath: 'dir/REMOTE_note.md',
 				}),
 			]);
@@ -507,7 +507,6 @@ describe('SyncPlanner', () => {
 			}));
 			expect(context?.local?.file.path).toBe('dir/note.md');
 			expect(context?.remote?.objectInfo.etag).toBe('remote-etag');
-			expect(contexts.has('dir/LOCAL_note.md')).toBe(false);
 			expect(contexts.has('dir/REMOTE_note.md')).toBe(false);
 			expect(contexts.has('.hidden/engine.json')).toBe(false);
 		});
@@ -556,9 +555,9 @@ describe('SyncPlanner', () => {
 			journal.getAllConflicts.mockResolvedValue([{
 				path: '.claude/skills/SKILL.md',
 				mode: 'both',
-				localArtifactPath: '.claude/skills/LOCAL_SKILL.md',
+				remoteArtifactPath: '.claude/skills/REMOTE_SKILL.md',
 			}]);
-			hiddenFiles = [{ path: '.claude/skills/LOCAL_SKILL.md', stat: { mtime: 1, size: 1 } }];
+			hiddenFiles = [{ path: '.claude/skills/REMOTE_SKILL.md', stat: { mtime: 1, size: 1 } }];
 			planner = createPlanner({ includeHiddenPaths: ['.claude/**/SKILL.md'] });
 
 			const contexts = await getPlannerPrivate(planner).discoverState();
@@ -570,12 +569,11 @@ describe('SyncPlanner', () => {
 			journal.getAllConflicts.mockResolvedValue([{
 				path: '.claude/skills/SKILL.md',
 				mode: 'both',
-				localArtifactPath: '.claude/skills/LOCAL_SKILL.md',
 				remoteArtifactPath: '.claude/skills/REMOTE_SKILL.md',
 			}]);
 			vaultPort.getHiddenFiles = jest.fn(async (patterns: string[]) =>
 				patterns.includes('.claude/**')
-					? [{ path: '.claude/skills/LOCAL_SKILL.md', stat: { mtime: 1, size: 1 } }]
+					? [{ path: '.claude/skills/REMOTE_SKILL.md', stat: { mtime: 1, size: 1 } }]
 					: []);
 			planner = createPlanner({ includeHiddenPaths: [] });
 
@@ -615,11 +613,10 @@ describe('SyncPlanner', () => {
 
 		it('keeps conflict records for excluded paths so they can still resolve', async () => {
 			planner = createPlanner();
-			addVaultFile('.trash/LOCAL_conflict.md');
+			addVaultFile('.trash/REMOTE_conflict.md');
 			journal.getAllConflicts.mockResolvedValue([
 				createConflictRecord({
 					path: '.trash/conflict.md',
-					localArtifactPath: '.trash/LOCAL_conflict.md',
 					remoteArtifactPath: '.trash/REMOTE_conflict.md',
 				}),
 			]);
@@ -629,8 +626,92 @@ describe('SyncPlanner', () => {
 
 			expect(context?.conflict).toBeDefined();
 			expect(context?.hasConflictArtifacts).toBe(true);
-			// Artifacts of an excluded conflict are never treated as ordinary files.
-			expect(contexts.has('.trash/LOCAL_conflict.md')).toBe(false);
+			expect(contexts.has('.trash/REMOTE_conflict.md')).toBe(false);
+		});
+
+		it('normalizes NFD local paths and NFC remote keys to the same canonical NFC context', async () => {
+			const nfd = 'pra\u0308miensparen-flexibel.md';
+			const nfc = 'pr\u00e4miensparen-flexibel.md';
+			addVaultFile(nfd, 'hello', 100, 5);
+			s3Provider.listObjects.mockResolvedValue([
+				createRemoteObject({ key: nfc, etag: '"etag-1"' }),
+			]);
+			journal.getAllStateRecords.mockResolvedValue([
+				createStateRecord({ path: nfc, localMtime: 100, localSize: 5, remoteEtag: 'etag-1' }),
+			]);
+
+			const contexts = await getPlannerPrivate(planner).discoverState();
+
+			expect([...contexts.keys()]).toEqual([nfc]);
+			expect(contexts.get(nfc)?.local?.file.path).toBe(nfd);
+			expect(contexts.get(nfc)?.remote?.relativeKey).toBe(nfc);
+		});
+
+		it('throws on local NFC/NFD path collisions instead of clobbering', async () => {
+			addVaultFile('pra\u0308miensparen.md', 'a', 100, 1);
+			addVaultFile('pr\u00e4miensparen.md', 'b', 100, 1);
+
+			await expect(getPlannerPrivate(planner).discoverState()).rejects.toThrow(/Unicode path collision/);
+		});
+
+		it('pairs delete-remote + new upload with matching fingerprint into rename-remote and exempts it from threshold count', async () => {
+			addVaultFile('new-name.md', 'same body', 200, 9);
+			s3Provider.listObjects.mockResolvedValue([
+				createRemoteObject({ key: 'old-name.md', etag: '"etag-old"' }),
+			]);
+			journal.getAllStateRecords.mockResolvedValue([
+				createStateRecord({
+					path: 'old-name.md',
+					contentFingerprint: 'sha256:same-body',
+					remoteEtag: 'etag-old',
+				}),
+			]);
+			mockedFingerprint.mockResolvedValue('sha256:same-body');
+			mockedDecide.mockImplementation((input) => {
+				if (input.path === 'old-name.md') return createPlanItem('old-name.md', 'delete-remote');
+				if (input.path === 'new-name.md') return createPlanItem('new-name.md', 'upload');
+				return createPlanItem(input.path, 'skip');
+			});
+
+			const plan = await planner.buildPlan();
+
+			expect(plan.items).toEqual([
+				expect.objectContaining({
+					action: 'rename-remote',
+					path: 'new-name.md',
+					renameFromPath: 'old-name.md',
+					renameFromRemoteKey: 'old-name.md',
+					renameFromEtag: 'etag-old',
+					localFingerprint: 'sha256:same-body',
+				}),
+			]);
+			expect(plan.changedSyncedFileCount).toBe(0);
+		});
+
+		it('re-conflicts when user manually deletes REMOTE_ artifact but remote was edited again meanwhile', async () => {
+			addVaultFile('note.md', 'local resolved', 200, 14);
+			s3Provider.listObjects.mockResolvedValue([
+				createRemoteObject({ key: 'note.md', etag: '"etag-newer"' }),
+			]);
+			journal.getAllConflicts.mockResolvedValue([
+				createConflictRecord({
+					path: 'note.md',
+					mode: 'both',
+					remoteArtifactPath: 'REMOTE_note.md',
+					remoteEtag: 'etag-original',
+				}),
+			]);
+			mockedDecide.mockReturnValue(createPlanItem('note.md', 'upload'));
+
+			const plan = await planner.buildPlan();
+
+			expect(plan.items).toEqual([
+				expect.objectContaining({
+					path: 'note.md',
+					action: 'conflict',
+					conflictMode: 'both',
+				}),
+			]);
 		});
 	});
 
@@ -728,6 +809,7 @@ describe('SyncPlanner', () => {
 			const result = await getPlannerPrivate(planner).classifyRemote({
 				path: 'remote.md',
 				remote: {
+					relativeKey: 'remote.md',
 					objectInfo: createRemoteObject({ key: 'remote.md' }),
 				},
 				hasConflictArtifacts: false,
@@ -740,6 +822,7 @@ describe('SyncPlanner', () => {
 			const result = await getPlannerPrivate(planner).classifyRemote({
 				path: 'etag.md',
 				remote: {
+					relativeKey: 'etag.md',
 					objectInfo: createRemoteObject({ key: 'etag.md', etag: 'etag-1' }),
 				},
 				baseline: createStateRecord({ path: 'etag.md', remoteEtag: 'etag-1' }),
@@ -760,6 +843,7 @@ describe('SyncPlanner', () => {
 			const result = await getPlannerPrivate(planner).classifyRemote({
 				path: 'fp-match.md',
 				remote: {
+					relativeKey: 'fp-match.md',
 					objectInfo: createRemoteObject({ key: 'fp-match.md', etag: 'etag-2' }),
 				},
 				baseline: createStateRecord({
@@ -783,6 +867,7 @@ describe('SyncPlanner', () => {
 			const result = await getPlannerPrivate(planner).classifyRemote({
 				path: 'fp-diff.md',
 				remote: {
+					relativeKey: 'fp-diff.md',
 					objectInfo: createRemoteObject({ key: 'fp-diff.md', etag: 'etag-2' }),
 				},
 				baseline: createStateRecord({
@@ -805,6 +890,7 @@ describe('SyncPlanner', () => {
 			const result = await getPlannerPrivate(planner).classifyRemote({
 				path: 'fallback.md',
 				remote: {
+					relativeKey: 'fallback.md',
 					objectInfo: createRemoteObject({ key: 'fallback.md', etag: 'etag-2' }),
 				},
 				baseline: createStateRecord({

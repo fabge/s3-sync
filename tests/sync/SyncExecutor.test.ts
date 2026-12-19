@@ -89,6 +89,7 @@ interface AppWithMocks {
 interface MockS3Provider {
 	headObject: jest.Mock<Promise<S3HeadResult | null | undefined>, [string]>;
 	uploadFile: jest.Mock<Promise<string>, [string, Uint8Array, Record<string, unknown>]>;
+	copyObject: jest.Mock<Promise<string>, [string, string, Record<string, unknown>?]>;
 	downloadFileWithMetadata: jest.Mock<Promise<S3DownloadResult | null>, [string]>;
 	deleteFile: jest.Mock<Promise<void>, [string, string?]>;
 }
@@ -99,6 +100,7 @@ interface MockJournal {
 	setConflict: jest.Mock<Promise<void>, [ConflictRecord]>;
 	deleteConflict: jest.Mock<Promise<void>, [string]>;
 	getAllConflicts: jest.Mock<Promise<ConflictRecord[]>, []>;
+	withBatch: jest.Mock<Promise<unknown>, [() => Promise<unknown>]>;
 }
 
 interface ExecutorInternals {
@@ -108,6 +110,7 @@ interface ExecutorInternals {
 	executeDownload(item: SyncPlanItem): Promise<void>;
 	executeDeleteLocal(item: SyncPlanItem): Promise<void>;
 	executeDeleteRemote(item: SyncPlanItem): Promise<void>;
+	executeRenameRemote(item: SyncPlanItem): Promise<void>;
 	executeConflict(item: SyncPlanItem): Promise<void>;
 	executeForget(item: SyncPlanItem): Promise<void>;
 	writeLocalFile(path: string, content: Uint8Array): Promise<VaultFile>;
@@ -253,6 +256,7 @@ function createExecutorContext(): ExecutorContext {
 	const s3Provider: MockS3Provider = {
 		headObject: jest.fn(),
 		uploadFile: jest.fn(),
+		copyObject: jest.fn(),
 		downloadFileWithMetadata: jest.fn(),
 		deleteFile: jest.fn(),
 	};
@@ -263,6 +267,7 @@ function createExecutorContext(): ExecutorContext {
 		setConflict: jest.fn().mockResolvedValue(undefined),
 		deleteConflict: jest.fn().mockResolvedValue(undefined),
 		getAllConflicts: jest.fn().mockResolvedValue([]),
+		withBatch: jest.fn((op: () => Promise<unknown>) => op()),
 	};
 
 	// The executor now depends on the structural vault port rather than App,
@@ -280,6 +285,8 @@ function createExecutorContext(): ExecutorContext {
 		createFolder: (path) => vault.createFolder(path),
 		rename: (entry, newPath) => vault.rename(entry as unknown as TFile, newPath),
 		trashFile: (file) => app.fileManager.trashFile(file as unknown as TFile),
+		readPluginFile: () => Promise.resolve(null),
+		writePluginFile: () => Promise.resolve(),
 	};
 
 	const executor = new SyncExecutor(
@@ -401,7 +408,7 @@ describe('SyncExecutor', () => {
 			expect(result.filesUploaded).toBe(1);
 			expect(result.filesDownloaded).toBe(1);
 			expect(result.filesDeleted).toBe(2);
-			expect(result.conflicts).toEqual(['from-journal.md']);
+			expect(result.conflicts).toEqual([createConflictRecord('from-journal.md')]);
 			expect(result.errors).toEqual([]);
 		});
 
@@ -510,7 +517,10 @@ describe('SyncExecutor', () => {
 				createPlanItem('conflict', { path: 'local-conflict.md', conflictMode: 'both' }),
 			]);
 
-			expect(result.conflicts).toEqual(['journal-a.md', 'journal-b.md']);
+			expect(result.conflicts).toEqual([
+				createConflictRecord('journal-a.md'),
+				createConflictRecord('journal-b.md'),
+			]);
 		});
 	});
 
@@ -587,17 +597,25 @@ describe('SyncExecutor', () => {
 			expect(journal.deleteConflict).toHaveBeenCalledWith('notes/test.md');
 		});
 
-		it('throws when the remote ETag changed since planning', async () => {
+		it('reuses planner fingerprint and ETag without redundant HEAD or re-hash', async () => {
 			const { internals, app, addFile, s3Provider, journal } = createExecutorContext();
-			const file = addFile('notes/test.md', 'local body');
+			const file = addFile('notes/test.md', 'local body', { mtime: 321, size: 10 });
 			app.vault.getAbstractFileByPath.mockReturnValue(file);
-			s3Provider.headObject.mockResolvedValue(createHeadResult({ etag: 'new-etag' }));
 
-			await expect(internals.executeAdopt(createPlanItem('adopt', {
+			await internals.executeAdopt(createPlanItem('adopt', {
 				expectedRemoteEtag: 'planned-etag',
-			}))).rejects.toThrow('Remote file notes/test.md changed since planning. Skipping adopt.');
+				localFingerprint: 'sha256:planned',
+				expectedLocalMtime: 321,
+				expectedLocalSize: 10,
+			}));
 
-			expect(journal.setStateRecord).not.toHaveBeenCalled();
+			expect(s3Provider.headObject).not.toHaveBeenCalled();
+			expect(mockedReadVaultFile).not.toHaveBeenCalled();
+			expect(journal.setStateRecord).toHaveBeenCalledWith(expect.objectContaining({
+				path: 'notes/test.md',
+				contentFingerprint: 'sha256:planned',
+				remoteEtag: 'planned-etag',
+			}));
 		});
 
 		it('throws when the local file changed since planning', async () => {
@@ -815,6 +833,7 @@ describe('SyncExecutor', () => {
 			const s3Provider: MockS3Provider = {
 				headObject: jest.fn(),
 				uploadFile: jest.fn(),
+				copyObject: jest.fn(),
 				downloadFileWithMetadata: jest.fn(),
 				deleteFile: jest.fn(),
 			};
@@ -824,6 +843,7 @@ describe('SyncExecutor', () => {
 				setConflict: jest.fn().mockResolvedValue(undefined),
 				deleteConflict: jest.fn().mockResolvedValue(undefined),
 				getAllConflicts: jest.fn().mockResolvedValue([]),
+				withBatch: jest.fn((op: () => Promise<unknown>) => op()),
 			};
 			const executor = new SyncExecutor(vault, s3Provider as never, journal as never);
 			return {
@@ -937,8 +957,42 @@ describe('SyncExecutor', () => {
 		});
 	});
 
+	describe('executeRenameRemote', () => {
+		it('copies server-side, deletes old key conditionally, and swaps journal baseline', async () => {
+			const { internals, app, addFile, s3Provider, journal } = createExecutorContext();
+			const file = addFile('notes/new.md', 'same body', { mtime: 500, size: 9 });
+			app.vault.getAbstractFileByPath.mockReturnValue(file);
+			s3Provider.copyObject.mockResolvedValue('copied-etag');
+
+			await internals.executeRenameRemote(createPlanItem('rename-remote', {
+				path: 'notes/new.md',
+				renameFromPath: 'notes/old.md',
+				renameFromRemoteKey: 'notes/old.md',
+				renameFromEtag: 'old-etag',
+				localFingerprint: 'sha256:same',
+				expectedLocalMtime: 500,
+				expectedLocalSize: 9,
+			}));
+
+			expect(s3Provider.copyObject).toHaveBeenCalledWith('notes/old.md', 'notes/new.md', {
+				copySourceIfMatch: 'old-etag',
+				ifNoneMatch: '*',
+				metadata: { 'obsidian-fingerprint': 'sha256:same' },
+			});
+			expect(s3Provider.deleteFile).toHaveBeenCalledWith('notes/old.md', 'old-etag');
+			expect(journal.deleteStateRecord).toHaveBeenCalledWith('notes/old.md');
+			expect(journal.setStateRecord).toHaveBeenCalledWith({
+				path: 'notes/new.md',
+				contentFingerprint: 'sha256:same',
+				localMtime: 500,
+				localSize: 9,
+				remoteEtag: 'copied-etag',
+			});
+		});
+	});
+
 	describe('executeConflict', () => {
-		it('creates both LOCAL_ and REMOTE_ artifacts for subdirectory conflicts', async () => {
+		it('keeps local file in place and writes REMOTE_ artifact for both conflicts', async () => {
 			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
 			const file = addFile('notes/test.md', 'local body');
 			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(file);
@@ -950,35 +1004,21 @@ describe('SyncExecutor', () => {
 				expectedLocalSize: 10,
 			}));
 
-			expect(app.vault.rename).toHaveBeenCalledWith(file, 'notes/LOCAL_test.md');
+			expect(app.vault.rename).not.toHaveBeenCalled();
 			expect(writeSpy.mock.calls[0]?.slice(0, 2)).toEqual(['notes/REMOTE_test.md', encode('remote body')]);
 			expect(journal.setConflict).toHaveBeenCalledWith(expect.objectContaining({
 				path: 'notes/test.md',
 				mode: 'both',
-				localArtifactPath: 'notes/LOCAL_test.md',
 				remoteArtifactPath: 'notes/REMOTE_test.md',
+				remoteEtag: 'remote-etag',
 			}));
-			// The record must be durable before the original is displaced.
-			const setConflictOrder = journal.setConflict.mock.invocationCallOrder[0]!;
-			const renameOrder = app.vault.rename.mock.invocationCallOrder[0]!;
-			expect(setConflictOrder).toBeLessThan(renameOrder);
+			// Conflict record must be durable before REMOTE_ hits disk.
+			expect(journal.setConflict.mock.invocationCallOrder[0]!).toBeLessThan(
+				writeSpy.mock.invocationCallOrder[0]!,
+			);
 		});
 
-		it('aborts before persisting conflict record if LOCAL_ artifact already exists', async () => {
-			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
-			addFile('notes/test.md', 'local body');
-			addFile('notes/LOCAL_test.md', 'stale artifact');
-
-			await expect(internals.executeConflict(createPlanItem('conflict', {
-				conflictMode: 'both',
-			}))).rejects.toThrow('Conflict artifact already exists: notes/LOCAL_test.md');
-
-			expect(s3Provider.downloadFileWithMetadata).not.toHaveBeenCalled();
-			expect(journal.setConflict).not.toHaveBeenCalled();
-			expect(app.vault.rename).not.toHaveBeenCalled();
-		});
-
-		it('does not displace the original when the remote download fails', async () => {
+		it('does not record conflict when the remote download fails', async () => {
 			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
 			addFile('notes/test.md', 'local body');
 			s3Provider.downloadFileWithMetadata.mockRejectedValue(new Error('network down'));
@@ -991,7 +1031,7 @@ describe('SyncExecutor', () => {
 			expect(journal.setConflict).not.toHaveBeenCalled();
 		});
 
-		it('does not rename a local conflict file that changed after planning', async () => {
+		it('does not record conflict when the local file changed after planning', async () => {
 			const { internals, addFile, app } = createExecutorContext();
 			addFile('notes/test.md', 'changed', { mtime: 999, size: 7 });
 
@@ -1003,7 +1043,7 @@ describe('SyncExecutor', () => {
 			expect(app.vault.rename).not.toHaveBeenCalled();
 		});
 
-		it('does not create a local conflict artifact when the local file disappeared', async () => {
+		it('does not record conflict when the local file disappeared', async () => {
 			const { internals, app } = createExecutorContext();
 			app.vault.getAbstractFileByPath.mockReturnValue(null);
 
@@ -1015,21 +1055,20 @@ describe('SyncExecutor', () => {
 			expect(app.vault.rename).not.toHaveBeenCalled();
 		});
 
-		it('creates only a LOCAL_ artifact for root-level local-only conflicts', async () => {
+		it('keeps local file in place without artifacts for local-only conflicts', async () => {
 			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
-			const file = addFile('test.md', 'local body');
+			addFile('test.md', 'local body');
 
 			await internals.executeConflict(createPlanItem('conflict', {
 				path: 'test.md',
 				conflictMode: 'local-only',
 			}));
 
-			expect(app.vault.rename).toHaveBeenCalledWith(file, 'LOCAL_test.md');
+			expect(app.vault.rename).not.toHaveBeenCalled();
 			expect(s3Provider.downloadFileWithMetadata).not.toHaveBeenCalled();
 			expect(journal.setConflict).toHaveBeenCalledWith(expect.objectContaining({
 				path: 'test.md',
 				mode: 'local-only',
-				localArtifactPath: 'LOCAL_test.md',
 				remoteArtifactPath: undefined,
 			}));
 		});
@@ -1050,8 +1089,8 @@ describe('SyncExecutor', () => {
 			expect(journal.setConflict).toHaveBeenCalledWith(expect.objectContaining({
 				path: 'images/test.png',
 				mode: 'remote-only',
-				localArtifactPath: undefined,
 				remoteArtifactPath: 'images/REMOTE_test.png',
+				remoteEtag: 'remote-etag',
 			}));
 		});
 	});

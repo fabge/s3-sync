@@ -1,10 +1,12 @@
-/** Type definitions for the minimal AWS-only sync build. */
+/** Type definitions for the minimal AWS S3 sync plugin. */
 
 export type SyncIntervalMinutes = 1 | 2 | 5 | 10 | 15 | 30;
 
 export interface S3SyncSettings {
 	region: string;
 	bucket: string;
+	/** Optional S3 key prefix (e.g. `notes/`). Empty syncs at bucket root. */
+	prefix: string;
 	accessKeyId: string;
 	secretAccessKey: string;
 	syncEnabled: boolean;
@@ -24,6 +26,7 @@ export interface S3SyncSettings {
 export const DEFAULT_SETTINGS: S3SyncSettings = {
 	region: 'eu-central-1',
 	bucket: '',
+	prefix: '',
 	accessKeyId: '',
 	secretAccessKey: '',
 	syncEnabled: false,
@@ -50,12 +53,14 @@ export type SyncAction =
 	| 'download'
 	| 'delete-local'
 	| 'delete-remote'
+	| 'rename-remote'
 	| 'conflict'
 	| 'forget';
 
 export type ConflictMode = 'both' | 'local-only' | 'remote-only';
 
 export interface SyncStateRecord {
+	/** Canonical NFC vault-relative path. */
 	path: string;
 	contentFingerprint: string;
 	localMtime: number;
@@ -64,21 +69,38 @@ export interface SyncStateRecord {
 }
 
 export interface ConflictRecord {
+	/** Canonical NFC vault-relative path. */
 	path: string;
 	mode: ConflictMode;
-	localArtifactPath?: string;
 	remoteArtifactPath?: string;
+	/** False between recording the conflict and finishing the REMOTE_ file write. */
+	artifactWritten?: boolean;
+	remoteEtag?: string;
+	remoteFingerprint?: string;
 }
 
 export interface SyncPlanItem {
+	/** Canonical NFC vault-relative path. */
 	path: string;
 	action: SyncAction;
+	/** Exact local vault path when it differs from NFC (e.g. macOS/iOS NFD). */
+	localPath?: string;
+	/** Exact remote relative key when it differs from NFC. */
+	remoteKey?: string;
 	conflictMode?: ConflictMode;
 	expectedRemoteEtag?: string;
 	expectRemoteAbsent?: boolean;
 	expectedLocalMtime?: number;
 	expectedLocalSize?: number;
 	expectLocalAbsent?: boolean;
+	/** Content fingerprint already computed by the planner. */
+	localFingerprint?: string;
+	/** Remote content already fetched by the planner when metadata lacked a fingerprint. */
+	prefetchedRemote?: S3DownloadResult;
+	/** Source path/key/ETag when `action === 'rename-remote'`. */
+	renameFromPath?: string;
+	renameFromRemoteKey?: string;
+	renameFromEtag?: string;
 }
 
 export interface SyncResult {
@@ -86,7 +108,7 @@ export interface SyncResult {
 	filesUploaded: number;
 	filesDownloaded: number;
 	filesDeleted: number;
-	conflicts: string[];
+	conflicts: ConflictRecord[];
 	errors: SyncError[];
 }
 
@@ -104,7 +126,8 @@ export interface DecisionInput {
 	path: string;
 	local: LocalClassification;
 	remote: RemoteClassification;
-	hasUnresolvedConflict: boolean;
+	conflictMode?: ConflictMode;
+	conflictArtifactIncomplete?: boolean;
 	hasConflictArtifacts: boolean;
 	localFingerprint?: string;
 	remoteFingerprint?: string;
@@ -150,12 +173,6 @@ export interface S3ObjectInfo {
 	etag?: string;
 }
 
-/**
- * Structural vault contract shared by the index-backed Obsidian vault and the
- * adapter-backed access used for allowlisted hidden paths. The sync core
- * depends on this instead of Obsidian's classes so neither path has to
- * masquerade as the other.
- */
 export interface VaultFile {
 	path: string;
 	stat: { mtime: number; size: number };
@@ -179,4 +196,7 @@ export interface VaultLike {
 	createFolder(path: string): Promise<VaultFolder>;
 	rename(entry: VaultEntry, newPath: string): Promise<void>;
 	trashFile(file: VaultFile): Promise<void>;
+	/** Read/write private plugin state files inside the plugin's config folder. */
+	readPluginFile(relativePath: string): Promise<string | null>;
+	writePluginFile(relativePath: string, content: string): Promise<void>;
 }

@@ -1,19 +1,22 @@
-import { Notice, Platform, Plugin } from 'obsidian';
-import { cloneSettings, DEFAULT_SETTINGS, S3SyncSettings, SyncProgress, SyncResult } from './types';
+import { Notice, Platform, Plugin, requestUrl, TAbstractFile } from 'obsidian';
+import {
+	cloneSettings,
+	ConflictRecord,
+	DEFAULT_SETTINGS,
+	S3SyncSettings,
+	SyncProgress,
+	SyncResult,
+} from './types';
 import { S3SyncSettingTab } from './settings';
 import { StatusBar } from './statusbar';
 import { S3Provider } from './storage/S3Provider';
 import { SyncJournal } from './sync/SyncJournal';
 import { createObsidianVault } from './vault/ObsidianVault';
-import { validateHiddenPatterns } from './vault/hiddenPaths';
+import { isNeverSyncable, validateHiddenPatterns } from './vault/hiddenPaths';
 import { SyncEngine } from './sync/SyncEngine';
 import { SyncScheduler, SyncTriggerSource } from './sync/SyncScheduler';
 import { ConflictResolutionChoice, SyncConflictModal } from './sync/SyncConflictModal';
-import { generateUuid } from './utils/sha256';
-
-interface PersistedPluginData extends Partial<S3SyncSettings> {
-	journalId?: unknown;
-}
+import { isHiddenPath, matchesAnyGlob, normalizePath } from './utils/paths';
 
 interface ObsidianSettingsApi {
 	open: () => void;
@@ -37,46 +40,57 @@ function formatProgressMessage(progress: SyncProgress): string {
 export default class S3SyncPlugin extends Plugin {
 	settings!: S3SyncSettings;
 
-	private journalId = '';
 	private s3Provider: S3Provider | null = null;
 	private statusBar: StatusBar | null = null;
 	private progressNotice: Notice | null = null;
 	private conflictModal: SyncConflictModal | null = null;
-	private lastConflicts: string[] = [];
+	private lastConflicts: ConflictRecord[] = [];
 	private syncJournal: SyncJournal | null = null;
 	private syncEngine: SyncEngine | null = null;
 	private syncScheduler: SyncScheduler | null = null;
+	private vaultReady = false;
+	private lastAutoNotice: string | null = null;
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
 
-		this.s3Provider = new S3Provider(this.settings);
+		const vault = createObsidianVault(this.app, this.manifest.id);
+		this.s3Provider = new S3Provider(this.settings, { requestFn: requestUrl });
 		this.conflictModal = new SyncConflictModal(
 			this.app,
 			() => {
 				void this.triggerManualSync();
 			},
+			(path, choice) => this.resolveConflict(path, choice),
 			(choice) => {
 				void this.resolveAllConflicts(choice);
 			},
 		);
+
+		const openConflictsOrSync = (): void => {
+			if (this.lastConflicts.length > 0) {
+				this.conflictModal?.openFor(this.lastConflicts);
+				return;
+			}
+			void this.triggerManualSync();
+		};
+
 		if (!Platform.isMobile) {
-			this.statusBar = new StatusBar(this, () => {
-				if (this.lastConflicts.length > 0) {
-					this.conflictModal?.openFor(this.lastConflicts);
-					return;
-				}
-				void this.triggerManualSync();
-			});
+			this.statusBar = new StatusBar(this, openConflictsOrSync);
 			this.statusBar.init();
 		}
 
-		this.syncJournal = new SyncJournal(this.journalId);
+		this.syncJournal = new SyncJournal(vault);
 		await this.syncJournal.initialize();
-		this.lastConflicts = (await this.syncJournal.getAllConflicts()).map((c) => c.path);
+		const corruptionError = this.syncJournal.getCorruptionError();
+		if (corruptionError) {
+			new Notice(`S3 Sync: ${corruptionError}`, 15_000);
+		} else {
+			this.lastConflicts = await this.syncJournal.getAllConflicts();
+		}
 
 		this.syncEngine = new SyncEngine(
-			createObsidianVault(this.app),
+			vault,
 			this.s3Provider,
 			this.syncJournal,
 			this.settings,
@@ -130,8 +144,10 @@ export default class S3SyncPlugin extends Plugin {
 		this.updateStatusBarFromSettings();
 		this.addSettingTab(new S3SyncSettingTab(this.app, this));
 
-		this.addRibbonIcon('refresh-cw', 'Sync vault', async () => {
-			await this.triggerManualSync();
+		// On mobile there is no status bar, so tapping the ribbon icon opens
+		// unresolved conflicts when any exist, matching desktop status bar behavior.
+		this.addRibbonIcon('refresh-cw', 'Sync vault', () => {
+			openConflictsOrSync();
 		});
 		this.addCommand({
 			id: 'sync-now',
@@ -143,7 +159,7 @@ export default class S3SyncPlugin extends Plugin {
 			name: 'Show conflicts',
 			callback: async () => {
 				if (this.syncJournal) {
-					this.lastConflicts = (await this.syncJournal.getAllConflicts()).map((c) => c.path);
+					this.lastConflicts = await this.syncJournal.getAllConflicts();
 				}
 				if (this.lastConflicts.length === 0) {
 					new Notice('No unresolved S3 sync conflicts.');
@@ -161,9 +177,14 @@ export default class S3SyncPlugin extends Plugin {
 				settings.openTabById(this.manifest.id);
 			},
 		});
-		this.startSyncServices();
 
+		// Never register vault/DOM auto-sync triggers or start timers before Obsidian
+		// finishes indexing the vault; syncing a half-loaded vault would treat
+		// unloaded notes as locally deleted.
 		this.app.workspace.onLayoutReady(() => {
+			this.vaultReady = true;
+			this.registerAutoSyncTriggers();
+			this.startSyncServices();
 			if (this.settings.syncEnabled && this.settings.syncOnStartup) {
 				void this.triggerSyncWithNotices('manual');
 			}
@@ -184,28 +205,52 @@ export default class S3SyncPlugin extends Plugin {
 		this.conflictModal = null;
 	}
 
-	async loadSettings(): Promise<void> {
-		const data = ((await this.loadData()) as PersistedPluginData | null) ?? {};
-		const { journalId, ...settingsData } = data;
-		const existingJournalId = typeof journalId === 'string' && journalId.length > 0
-			? journalId
-			: undefined;
+	private registerAutoSyncTriggers(): void {
+		const onVaultEvent = (file: TAbstractFile): void => {
+			if (this.syncEngine?.isInProgress()) return;
+			if (!this.isPathInSyncScope(file.path)) return;
+			this.syncScheduler?.notifyLocalChange();
+		};
 
-		// data.json is hand-editable, so both glob lists are coerced to string
-		// arrays before anything reads them. cloneSettings spreads them, so a
-		// hand-edited `null` here would throw out of onload and leave no UI to
-		// repair it from.
-		const merged = { ...DEFAULT_SETTINGS, ...settingsData };
+		this.registerEvent(this.app.vault.on('create', onVaultEvent));
+		this.registerEvent(this.app.vault.on('modify', onVaultEvent));
+		this.registerEvent(this.app.vault.on('delete', onVaultEvent));
+		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+			if (this.syncEngine?.isInProgress()) return;
+			if (this.isPathInSyncScope(file.path) || this.isPathInSyncScope(oldPath)) {
+				this.syncScheduler?.notifyLocalChange();
+			}
+		}));
+
+		this.registerDomEvent(activeDocument, 'visibilitychange', () => {
+			if (activeDocument.visibilityState === 'visible') {
+				this.syncScheduler?.notifyResume();
+			}
+		});
+		this.registerDomEvent(activeWindow, 'focus', () => {
+			this.syncScheduler?.notifyResume();
+		});
+	}
+
+	private isPathInSyncScope(path: string): boolean {
+		const canonical = normalizePath(path);
+		if (isNeverSyncable(canonical, this.app.vault.configDir)) return false;
+		if (isHiddenPath(canonical) && !matchesAnyGlob(canonical, this.settings.includeHiddenPaths)) {
+			return false;
+		}
+		return !matchesAnyGlob(canonical, this.settings.excludePatterns);
+	}
+
+	async loadSettings(): Promise<void> {
+		const data = ((await this.loadData()) as Partial<S3SyncSettings> | null) ?? {};
+
+		const merged = { ...DEFAULT_SETTINGS, ...data };
 		const hidden = toPatternList(merged.includeHiddenPaths);
 		const excludes = toPatternList(merged.excludePatterns);
 		merged.includeHiddenPaths = hidden.patterns;
 		merged.excludePatterns = excludes.patterns;
+		if (typeof merged.prefix !== 'string') merged.prefix = '';
 		this.settings = cloneSettings(merged);
-
-		// Assigned before anything can persist: persistSettings() writes
-		// journalId, so saving while it is still '' would orphan the journal
-		// and silently discard every sync baseline on the next launch.
-		this.journalId = existingJournalId ?? generateUuid();
 
 		const { accepted, rejected } = validateHiddenPatterns(
 			this.settings.includeHiddenPaths,
@@ -221,9 +266,8 @@ export default class S3SyncPlugin extends Plugin {
 			console.warn(`[S3 Sync] Dropped ${dropped} non-string pattern(s) from data.json.`);
 		}
 
-		// Written back so an invalid entry is reported once, not on every load.
-		if (!existingJournalId || rejected.length > 0 || dropped > 0) {
-			await this.persistSettings();
+		if (rejected.length > 0 || dropped > 0) {
+			await this.saveData(this.settings);
 		}
 	}
 
@@ -234,19 +278,10 @@ export default class S3SyncPlugin extends Plugin {
 			return;
 		}
 
-		// No awaits between the in-progress check and these updates — an await
-		// here would let a scheduled sync start against half-applied settings.
 		this.s3Provider?.updateSettings(this.settings);
 		this.syncEngine?.updateSettings(this.settings);
 		this.syncScheduler?.updateSettings(this.settings);
-		await this.persistSettings();
-	}
-
-	private async persistSettings(): Promise<void> {
-		await this.saveData({
-			...this.settings,
-			journalId: this.journalId,
-		});
+		await this.saveData(this.settings);
 	}
 
 	onSettingsChanged(): void {
@@ -284,7 +319,7 @@ export default class S3SyncPlugin extends Plugin {
 	}
 
 	private startSyncServices(): void {
-		if (this.settings.syncEnabled && this.settings.autoSyncEnabled) {
+		if (this.vaultReady && this.settings.syncEnabled && this.settings.autoSyncEnabled) {
 			this.syncScheduler?.start();
 		}
 	}
@@ -310,17 +345,26 @@ export default class S3SyncPlugin extends Plugin {
 
 	private notifyAutoSyncOutcome(result: SyncResult): void {
 		const nonRecoverable = result.errors.find((error) => !error.recoverable);
+		let message: string | null = null;
+		let timeout = 8_000;
 		if (nonRecoverable) {
-			new Notice(`S3 Sync: ${nonRecoverable.message}`, 15_000);
+			message = `S3 Sync: ${nonRecoverable.message}`;
+			timeout = 15_000;
+		} else if (result.errors[0]) {
+			message = `S3 Sync error: ${result.errors[0].message}`;
+		} else if (result.conflicts.length > 0) {
+			message = `S3 Sync: ${result.conflicts.length} conflict(s). Run "Show conflicts" to review.`;
+		}
+
+		if (!message) {
+			this.lastAutoNotice = null;
 			return;
 		}
-		if (result.errors[0]) {
-			new Notice(`S3 Sync error: ${result.errors[0].message}`, 8_000);
+		if (message === this.lastAutoNotice) {
 			return;
 		}
-		if (result.conflicts.length > 0) {
-			new Notice(`S3 Sync: ${result.conflicts.length} conflict(s). Run "Show conflicts" to review.`, 8_000);
-		}
+		this.lastAutoNotice = message;
+		new Notice(message, timeout);
 	}
 
 	private showSyncResultNotice(result: SyncResult): void {
@@ -355,6 +399,24 @@ export default class S3SyncPlugin extends Plugin {
 		);
 	}
 
+	async resolveConflict(path: string, choice: ConflictResolutionChoice): Promise<void> {
+		if (!this.syncEngine) {
+			new Notice('Sync engine is not initialized yet.');
+			return;
+		}
+
+		try {
+			await this.syncEngine.resolveConflict(path, choice);
+			this.lastConflicts = this.syncJournal
+				? await this.syncJournal.getAllConflicts()
+				: [];
+			this.updateStatusBarFromSettings();
+			new Notice(`Resolved ${path} keeping ${choice}.`);
+		} catch (error) {
+			new Notice(error instanceof Error ? error.message : 'Failed to resolve conflict.');
+		}
+	}
+
 	async resolveAllConflicts(choice: ConflictResolutionChoice): Promise<void> {
 		if (!this.syncEngine) {
 			new Notice('Sync engine is not initialized yet.');
@@ -364,7 +426,7 @@ export default class S3SyncPlugin extends Plugin {
 		try {
 			const count = await this.syncEngine.resolveAllConflicts(choice);
 			this.lastConflicts = this.syncJournal
-				? (await this.syncJournal.getAllConflicts()).map((c) => c.path)
+				? await this.syncJournal.getAllConflicts()
 				: [];
 			this.updateStatusBarFromSettings();
 			new Notice(`Resolved ${count} conflict(s) keeping ${choice}. Syncing…`);
@@ -385,6 +447,11 @@ export default class S3SyncPlugin extends Plugin {
 	}
 
 	async triggerManualSync(): Promise<void> {
+		if (!this.vaultReady) {
+			new Notice('Vault is still loading. Try syncing again in a moment.');
+			return;
+		}
+
 		if (!this.settings.syncEnabled) {
 			new Notice('Sync is disabled. Enable it in settings.');
 			return;

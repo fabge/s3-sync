@@ -219,4 +219,44 @@ describe('SyncScheduler', () => {
 			expect(setIntervalSpy).toHaveBeenNthCalledWith(2, expect.any(Function), 600000);
 		});
 	});
+
+	describe('event-driven and foreground-resume triggers', () => {
+		it('debounces rapid local edits into a single auto-sync', () => {
+			const { scheduler } = createSchedulerContext();
+			const triggerSyncSpy = jest.spyOn(scheduler, 'triggerSync').mockResolvedValue(null);
+
+			scheduler.start();
+			scheduler.notifyLocalChange();
+			jest.advanceTimersByTime(5_000);
+			scheduler.notifyLocalChange();
+			jest.advanceTimersByTime(9_999);
+			expect(triggerSyncSpy).not.toHaveBeenCalled();
+
+			jest.advanceTimersByTime(1);
+			expect(triggerSyncSpy).toHaveBeenCalledTimes(1);
+			expect(triggerSyncSpy).toHaveBeenCalledWith('auto');
+		});
+
+		it('triggers auto-sync on foreground resume and respects cooldown', async () => {
+			const { scheduler, syncEngineMocks } = createSchedulerContext();
+			syncEngineMocks.sync.mockResolvedValue(createSyncResult());
+
+			scheduler.start();
+			scheduler.notifyResume();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(syncEngineMocks.sync).toHaveBeenCalledTimes(1);
+
+			// Immediate second resume within cooldown is ignored.
+			scheduler.notifyResume();
+			await Promise.resolve();
+			expect(syncEngineMocks.sync).toHaveBeenCalledTimes(1);
+
+			// After cooldown elapses, resume triggers again.
+			jest.advanceTimersByTime(30_000);
+			scheduler.notifyResume();
+			await Promise.resolve();
+			expect(syncEngineMocks.sync).toHaveBeenCalledTimes(2);
+		});
+	});
 });

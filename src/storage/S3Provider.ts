@@ -1,8 +1,8 @@
-/** Minimal AWS S3 client over Obsidian `requestUrl` with SigV4 signing and timeouts. */
+/** Minimal AWS S3 client with SigV4 signing, conditional writes, and timeouts. */
 
-import { requestUrl, RequestUrlParam, RequestUrlResponse } from 'obsidian';
 import { cloneSettings, S3DownloadResult, S3HeadResult, S3ObjectInfo, S3SyncSettings } from '../types';
 import { normalizeEntityTag } from '../utils/etags';
+import { contentTypeForPath, normalizePrefix } from '../utils/paths';
 import { toArrayBuffer } from '../utils/vaultFiles';
 import { awsUriEncode, encodeS3Path, signS3Request } from './sigv4';
 
@@ -14,10 +14,26 @@ const RETRY_BASE_DELAY_MS = 250;
 const REGION_PATTERN = /^[a-z0-9-]+$/;
 const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 
-export type RequestUrlFn = (params: RequestUrlParam) => Promise<RequestUrlResponse>;
+export interface HttpRequestParams {
+	url: string;
+	method?: string;
+	headers?: Record<string, string>;
+	contentType?: string;
+	body?: string | ArrayBuffer;
+	throw?: boolean;
+}
+
+export interface HttpResponse {
+	status: number;
+	headers: Record<string, string>;
+	arrayBuffer: ArrayBuffer;
+	text: string;
+}
+
+export type RequestUrlFn = (params: HttpRequestParams) => Promise<HttpResponse>;
 
 export interface S3ProviderOptions {
-	requestFn?: RequestUrlFn;
+	requestFn: RequestUrlFn;
 	timeoutMs?: number;
 	transferTimeoutMs?: number;
 	retryBaseDelayMs?: number;
@@ -152,16 +168,21 @@ export class S3Provider {
 	private transferTimeoutMs: number;
 	private retryBaseDelayMs: number;
 
-	constructor(settings: S3SyncSettings, options?: S3ProviderOptions) {
+	constructor(settings: S3SyncSettings, options: S3ProviderOptions) {
 		this.settings = cloneSettings(settings);
-		this.requestFn = options?.requestFn ?? requestUrl;
-		this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-		this.transferTimeoutMs = options?.transferTimeoutMs ?? options?.timeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS;
-		this.retryBaseDelayMs = options?.retryBaseDelayMs ?? RETRY_BASE_DELAY_MS;
+		this.requestFn = options.requestFn;
+		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		this.transferTimeoutMs = options.transferTimeoutMs ?? options.timeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS;
+		this.retryBaseDelayMs = options.retryBaseDelayMs ?? RETRY_BASE_DELAY_MS;
 	}
 
 	updateSettings(settings: S3SyncSettings): void {
 		this.settings = cloneSettings(settings);
+	}
+
+	private fullKey(relativeKey: string): string {
+		const prefix = normalizePrefix(this.settings.prefix);
+		return prefix ? `${prefix}${relativeKey}` : relativeKey;
 	}
 
 	async testConnection(): Promise<string> {
@@ -173,7 +194,10 @@ export class S3Provider {
 
 		try {
 			await this.send('HEAD', '');
-			return `Connected successfully to ${settings.bucket}`;
+			const prefix = normalizePrefix(settings.prefix);
+			return prefix
+				? `Connected successfully to ${settings.bucket}/${prefix}`
+				: `Connected successfully to ${settings.bucket}`;
 		} catch (error) {
 			if (error instanceof S3Error) {
 				if (error.code === 'NotFound' || error.statusCode === 404) {
@@ -200,10 +224,14 @@ export class S3Provider {
 
 	async listObjects(): Promise<S3ObjectInfo[]> {
 		const objects: S3ObjectInfo[] = [];
+		const prefix = normalizePrefix(this.settings.prefix);
 		let continuationToken: string | undefined;
 
 		do {
 			const query: Record<string, string> = { 'list-type': '2' };
+			if (prefix) {
+				query['prefix'] = prefix;
+			}
 			if (continuationToken) {
 				query['continuation-token'] = continuationToken;
 			}
@@ -220,7 +248,7 @@ export class S3Provider {
 	/** Get content and metadata together to avoid a separate head+get race. */
 	async downloadFileWithMetadata(key: string): Promise<S3DownloadResult | null> {
 		try {
-			const response = await this.send('GET', key);
+			const response = await this.send('GET', this.fullKey(key));
 			const content = new Uint8Array(response.arrayBuffer ?? new ArrayBuffer(0));
 			return { content, ...this.toS3HeadResult(response.headers) };
 		} catch (error) {
@@ -233,7 +261,7 @@ export class S3Provider {
 
 	async headObject(key: string): Promise<S3HeadResult | null> {
 		try {
-			const response = await this.send('HEAD', key);
+			const response = await this.send('HEAD', this.fullKey(key));
 			return this.toS3HeadResult(response.headers);
 		} catch (error) {
 			if (error instanceof S3Error && (error.statusCode === 404 || error.code === 'NoSuchKey' || error.code === 'NotFound')) {
@@ -250,7 +278,7 @@ export class S3Provider {
 		options?: { ifMatch?: string; ifNoneMatch?: string; metadata?: Record<string, string> },
 	): Promise<string> {
 		const headers: Record<string, string> = {
-			'content-type': 'application/octet-stream',
+			'content-type': contentTypeForPath(key),
 		};
 		const ifMatch = this.toConditionalEntityTag(options?.ifMatch);
 		const ifNoneMatch = this.toConditionalEntityTag(options?.ifNoneMatch);
@@ -261,16 +289,59 @@ export class S3Provider {
 			headers[`x-amz-meta-${metaKey.toLowerCase()}`] = metaValue;
 		}
 
-		const response = await this.send('PUT', key, { headers, body: content });
+		const response = await this.send('PUT', this.fullKey(key), { headers, body: content });
 		const responseHeaders = lowerCaseHeaders(response.headers);
 		return normalizeEntityTag(responseHeaders['etag']);
+	}
+
+	/** Server-side copy within the same bucket for fast remote renames. */
+	async copyObject(
+		sourceKey: string,
+		destKey: string,
+		options?: {
+			copySourceIfMatch?: string;
+			ifNoneMatch?: string;
+			metadata?: Record<string, string>;
+		},
+	): Promise<string> {
+		const encodedSource = `/${awsUriEncode(this.settings.bucket)}${encodeS3Path(this.fullKey(sourceKey))}`;
+		const headers: Record<string, string> = {
+			'x-amz-copy-source': encodedSource,
+		};
+		const sourceIfMatch = this.toConditionalEntityTag(options?.copySourceIfMatch);
+		if (sourceIfMatch) headers['x-amz-copy-source-if-match'] = sourceIfMatch;
+		const ifNoneMatch = this.toConditionalEntityTag(options?.ifNoneMatch);
+		if (ifNoneMatch) headers['if-none-match'] = ifNoneMatch;
+
+		if (options?.metadata) {
+			headers['x-amz-metadata-directive'] = 'REPLACE';
+			headers['content-type'] = contentTypeForPath(destKey);
+			for (const [metaKey, metaValue] of Object.entries(options.metadata)) {
+				headers[`x-amz-meta-${metaKey.toLowerCase()}`] = metaValue;
+			}
+		}
+
+		const response = await this.send('PUT', this.fullKey(destKey), { headers });
+		const xml = this.decodeText(response);
+		// S3 CopyObject can report an internal failure as <Error> inside a 200 OK body.
+		if (/<Error[\s>]/.test(xml)) {
+			throw this.buildS3Error(response);
+		}
+		if (!/<CopyObjectResult[\s>]/.test(xml)) {
+			throw new Error('Incomplete or malformed S3 CopyObject response');
+		}
+		const xmlEtag = extractXmlTag(xml, 'ETag');
+		if (!xmlEtag) {
+			throw new Error('S3 CopyObject response missing ETag');
+		}
+		return normalizeEntityTag(xmlEtag);
 	}
 
 	async deleteFile(key: string, ifMatch?: string): Promise<void> {
 		const headers: Record<string, string> = {};
 		const conditional = this.toConditionalEntityTag(ifMatch);
 		if (conditional) headers['if-match'] = conditional;
-		await this.send('DELETE', key, { headers });
+		await this.send('DELETE', this.fullKey(key), { headers });
 	}
 
 	destroy(): void {
@@ -300,7 +371,6 @@ export class S3Provider {
 		if (regionError) throw new Error(regionError);
 
 		const dnsSuffix = region.startsWith('cn-') ? 'amazonaws.com.cn' : 'amazonaws.com';
-		// Dotted bucket names fail TLS wildcard matching on virtual-hosted URLs.
 		if (bucket.includes('.')) {
 			const encodedKey = key ? encodeS3Path(key) : '';
 			return {
@@ -314,7 +384,7 @@ export class S3Provider {
 		};
 	}
 
-	private decodeText(response: RequestUrlResponse): string {
+	private decodeText(response: HttpResponse): string {
 		if (typeof response.text === 'string' && response.text.length > 0) {
 			return response.text;
 		}
@@ -332,7 +402,7 @@ export class S3Provider {
 			headers?: Record<string, string>;
 			body?: Uint8Array;
 		},
-	): Promise<RequestUrlResponse> {
+	): Promise<HttpResponse> {
 		const region = this.settings.region || 'eu-central-1';
 		const { host, path } = this.buildEndpoint(key);
 
@@ -355,7 +425,7 @@ export class S3Provider {
 					},
 				);
 
-				const params: RequestUrlParam = {
+				const params: HttpRequestParams = {
 					url: signed.url,
 					method,
 					headers: signed.headers,
@@ -392,9 +462,9 @@ export class S3Provider {
 	}
 
 	private async requestWithTimeout(
-		params: RequestUrlParam,
+		params: HttpRequestParams,
 		timeoutMs: number,
-	): Promise<RequestUrlResponse> {
+	): Promise<HttpResponse> {
 		let timeoutId: number | undefined;
 		const timeoutPromise = new Promise<never>((_, reject) => {
 			timeoutId = window.setTimeout(() => {
@@ -411,7 +481,7 @@ export class S3Provider {
 		}
 	}
 
-	private buildS3Error(response: RequestUrlResponse): S3Error {
+	private buildS3Error(response: HttpResponse): S3Error {
 		const text = this.decodeText(response);
 		const code = extractXmlTag(text, 'Code')
 			?? (response.status === 404 ? 'NotFound'

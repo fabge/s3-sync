@@ -124,6 +124,21 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			});
 
 		new Setting(containerEl)
+			.setName('Prefix')
+			.setDesc('Optional folder prefix inside the bucket (leave empty for bucket root)')
+			.addText((text) => {
+				// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal example value
+				text.setPlaceholder('notes/');
+				text.setValue(this.plugin.settings.prefix);
+				this.registerBlurSave(text, async () => {
+					const next = text.getValue().trim();
+					if (next === this.plugin.settings.prefix) return;
+					this.plugin.settings.prefix = next;
+					await this.plugin.saveSettings();
+				});
+			});
+
+		new Setting(containerEl)
 			.setName('Access key ID')
 			.setDesc('Access key for the bucket')
 			.addText((text) => {
@@ -197,7 +212,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Auto-sync')
-			.setDesc('Automatically sync at regular intervals')
+			.setDesc('Automatically sync after edits, when returning to Obsidian, and at regular intervals')
 			.addToggle((toggle) => {
 				toggle.setValue(this.plugin.settings.autoSyncEnabled);
 				toggle.onChange(async (value) => {

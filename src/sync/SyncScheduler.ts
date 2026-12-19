@@ -1,4 +1,4 @@
-/** Periodic sync timer wrapper. */
+/** Sync trigger coordinator: periodic timer, debounced local edits, and foreground resume. */
 
 import { SyncEngine } from './SyncEngine';
 import {
@@ -10,10 +10,22 @@ import {
 
 export type SyncTriggerSource = 'manual' | 'auto';
 
+const DEFAULT_DEBOUNCE_MS = 10_000;
+const DEFAULT_RESUME_COOLDOWN_MS = 30_000;
+
+export interface SyncSchedulerOptions {
+	debounceMs?: number;
+	resumeCooldownMs?: number;
+}
+
 export class SyncScheduler {
 	private intervalId: number | null = null;
+	private debounceId: number | null = null;
 	private isEnabled = false;
+	private lastCompletedAt = 0;
 	private settings: S3SyncSettings;
+	private debounceMs: number;
+	private resumeCooldownMs: number;
 
 	private onSyncStart?: (source: SyncTriggerSource) => void;
 	private onSyncProgress?: SyncProgressCallback;
@@ -22,8 +34,11 @@ export class SyncScheduler {
 	constructor(
 		private syncEngine: SyncEngine,
 		settings: S3SyncSettings,
+		options?: SyncSchedulerOptions,
 	) {
 		this.settings = cloneSettings(settings);
+		this.debounceMs = options?.debounceMs ?? DEFAULT_DEBOUNCE_MS;
+		this.resumeCooldownMs = options?.resumeCooldownMs ?? DEFAULT_RESUME_COOLDOWN_MS;
 	}
 
 	setCallbacks(callbacks: {
@@ -36,7 +51,6 @@ export class SyncScheduler {
 		this.onSyncComplete = callbacks.onSyncComplete;
 	}
 
-	/** Only stores the settings; main restarts the scheduler on settings changes. */
 	updateSettings(settings: S3SyncSettings): void {
 		this.settings = cloneSettings(settings);
 	}
@@ -54,6 +68,10 @@ export class SyncScheduler {
 	}
 
 	stop(): void {
+		if (this.debounceId !== null) {
+			window.clearTimeout(this.debounceId);
+			this.debounceId = null;
+		}
 		if (!this.isEnabled) return;
 		if (this.intervalId !== null) {
 			window.clearInterval(this.intervalId);
@@ -62,14 +80,47 @@ export class SyncScheduler {
 		this.isEnabled = false;
 	}
 
+	/** Schedule a debounced auto-sync after a local vault edit. */
+	notifyLocalChange(): void {
+		if (!this.isEnabled || !this.settings.syncEnabled || !this.settings.autoSyncEnabled) {
+			return;
+		}
+		if (this.debounceId !== null) {
+			window.clearTimeout(this.debounceId);
+		}
+		this.debounceId = window.setTimeout(() => {
+			this.debounceId = null;
+			void this.triggerSync('auto');
+		}, this.debounceMs);
+	}
+
+	/**
+	 * Trigger a sync when the app returns to the foreground (critical on iOS
+	 * where backgrounding pauses timers), throttled by a short cooldown so
+	 * rapid window switching on desktop doesn't spam S3.
+	 */
+	notifyResume(): void {
+		if (!this.isEnabled || !this.settings.syncEnabled || !this.settings.autoSyncEnabled) {
+			return;
+		}
+		if (this.syncEngine.isInProgress()) return;
+		if (Date.now() - this.lastCompletedAt < this.resumeCooldownMs) return;
+		void this.triggerSync('auto');
+	}
+
 	async triggerSync(source: SyncTriggerSource = 'manual'): Promise<SyncResult | null> {
 		if (this.syncEngine.isInProgress()) {
 			return null;
+		}
+		if (this.debounceId !== null) {
+			window.clearTimeout(this.debounceId);
+			this.debounceId = null;
 		}
 
 		this.onSyncStart?.(source);
 
 		const result = await this.syncEngine.sync(this.onSyncProgress);
+		this.lastCompletedAt = Date.now();
 		this.onSyncComplete?.(result, source);
 		return result;
 	}

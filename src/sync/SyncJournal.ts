@@ -1,170 +1,222 @@
 /**
- * IndexedDB persistence for per-file sync baselines, conflict records, and
- * plugin metadata. Reopens transparently if iOS WebKit terminates the backing
- * storage process after backgrounding, and bounds operations with a timeout so
- * a stalled IDB connection cannot hang sync indefinitely.
+ * Local JSON file persistence for per-file sync baselines, conflict records,
+ * and plugin metadata. Stored inside the plugin's own config directory (never
+ * synced, never evicted by iOS WebKit like IndexedDB).
  */
 
-import { DBSchema, IDBPDatabase, openDB } from 'idb';
-import { ConflictRecord, SyncStateRecord } from '../types';
+import { ConflictRecord, SyncStateRecord, VaultLike } from '../types';
 
-type SyncJournalMetadataValue = string | number | boolean;
+export type SyncJournalMetadataValue = string | number | boolean;
 
 const DESTINATION_FINGERPRINT_KEY = 'destinationFingerprint';
-const DB_NAME_PREFIX = 'obsidian-s3-sync-journal';
-const DB_VERSION = 1;
-const DEFAULT_TIMEOUT_MS = 15_000;
+const JOURNAL_FILENAME = 'journal.json';
+const JOURNAL_TMP_FILENAME = `${JOURNAL_FILENAME}.tmp`;
+const JOURNAL_VERSION = 1;
+const BATCH_FLUSH_EVERY = 50;
 
-interface SyncJournalDB extends DBSchema {
-	stateRecords: { key: string; value: SyncStateRecord };
-	conflicts: { key: string; value: ConflictRecord };
-	metadata: { key: string; value: SyncJournalMetadataValue };
+interface JournalFile {
+	version: number;
+	records: Record<string, SyncStateRecord>;
+	conflicts: Record<string, ConflictRecord>;
+	metadata: Record<string, SyncJournalMetadataValue>;
 }
 
-function isClosedConnectionError(error: unknown): boolean {
-	if (!(error instanceof Error)) return false;
-	return error.name === 'InvalidStateError'
-		|| /closing|closed|terminated/i.test(error.message);
+function emptyJournal(): JournalFile {
+	return {
+		version: JOURNAL_VERSION,
+		records: {},
+		conflicts: {},
+		metadata: {},
+	};
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export class SyncJournal {
-	private db: IDBPDatabase<SyncJournalDB> | null = null;
-	private opening: Promise<IDBPDatabase<SyncJournalDB>> | null = null;
+	private data: JournalFile = emptyJournal();
 	private initialized = false;
+	private corruptionError: string | null = null;
+	private batchDepth = 0;
+	private dirtyCount = 0;
+	private writeChain: Promise<void> = Promise.resolve();
 
-	constructor(
-		private journalId: string,
-		private timeoutMs: number = DEFAULT_TIMEOUT_MS,
-	) {}
+	constructor(private vault: VaultLike) {}
 
 	async initialize(): Promise<void> {
-		this.initialized = true;
-		await this.open();
-	}
-
-	private async open(): Promise<IDBPDatabase<SyncJournalDB>> {
-		if (this.db) return this.db;
-		if (this.opening) return this.opening;
-
-		this.opening = this.withTimeout(
-			openDB<SyncJournalDB>(`${DB_NAME_PREFIX}-${this.journalId}`, DB_VERSION, {
-				upgrade(db) {
-					db.createObjectStore('stateRecords', { keyPath: 'path' });
-					db.createObjectStore('conflicts', { keyPath: 'path' });
-					db.createObjectStore('metadata');
-				},
-				terminated: () => {
-					this.db = null;
-				},
-			}),
-			'opening sync journal',
-		).then((db) => {
-			this.opening = null;
-			if (!this.initialized) {
-				db.close();
-				throw new Error('SyncJournal was closed while opening.');
+		this.corruptionError = null;
+		let raw = await this.vault.readPluginFile(JOURNAL_FILENAME);
+		let recoveredFromTmp = false;
+		if (raw === null) {
+			const tmpRaw = await this.vault.readPluginFile(JOURNAL_TMP_FILENAME);
+			if (tmpRaw !== null) {
+				raw = tmpRaw;
+				recoveredFromTmp = true;
 			}
-			this.db = db;
-			return db;
-		}, (error) => {
-			this.opening = null;
-			throw error;
-		});
-
-		return this.opening;
+		}
+		if (raw !== null) {
+			try {
+				if (raw.trim().length === 0) {
+					throw new Error('journal.json is empty');
+				}
+				const parsed: unknown = JSON.parse(raw);
+				if (
+					!isPlainObject(parsed)
+					|| parsed.version !== JOURNAL_VERSION
+					|| !isPlainObject(parsed.records)
+					|| !isPlainObject(parsed.conflicts)
+					|| !isPlainObject(parsed.metadata)
+				) {
+					throw new Error('journal.json has an unexpected format');
+				}
+				this.data = {
+					version: JOURNAL_VERSION,
+					records: { ...(parsed.records as Record<string, SyncStateRecord>) },
+					conflicts: { ...(parsed.conflicts as Record<string, ConflictRecord>) },
+					metadata: { ...(parsed.metadata as Record<string, SyncJournalMetadataValue>) },
+				};
+				if (recoveredFromTmp) {
+					await this.flush();
+				}
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				this.data = emptyJournal();
+				this.corruptionError =
+					`Sync journal is damaged (${reason}). Use "Reset sync journal" in Advanced settings to recover.`;
+				console.error(`[S3 Sync] ${this.corruptionError}`);
+			}
+		} else {
+			this.data = emptyJournal();
+		}
+		this.initialized = true;
 	}
 
-	private async withDb<T>(label: string, operation: (db: IDBPDatabase<SyncJournalDB>) => Promise<T>): Promise<T> {
+	/** Non-null when journal.json existed but could not be parsed safely. */
+	getCorruptionError(): string | null {
+		return this.corruptionError;
+	}
+
+	private ensureReady(): void {
 		if (!this.initialized) {
 			throw new Error('SyncJournal not initialized. Call initialize() first.');
 		}
-
-		for (let attempt = 0; attempt < 2; attempt++) {
-			const db = await this.open();
-			try {
-				return await this.withTimeout(operation(db), label);
-			} catch (error) {
-				if (attempt === 0 && isClosedConnectionError(error)) {
-					this.db = null;
-					continue;
-				}
-				throw error;
-			}
+		if (this.corruptionError) {
+			throw new Error(this.corruptionError);
 		}
-
-		throw new Error(`SyncJournal failed during ${label}`);
 	}
 
-	private async withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
-		let timeoutId: number | undefined;
-		const timeout = new Promise<never>((_, reject) => {
-			timeoutId = window.setTimeout(() => {
-				this.db = null;
-				reject(new Error(`IndexedDB timed out while ${label}`));
-			}, this.timeoutMs);
-		});
-
+	/**
+	 * Coalesce journal disk writes during a sync run, checkpointing every
+	 * `BATCH_FLUSH_EVERY` mutations and flushing on exit.
+	 */
+	async withBatch<T>(operation: () => Promise<T>): Promise<T> {
+		this.ensureReady();
+		this.batchDepth++;
 		try {
-			return await Promise.race([promise, timeout]);
+			return await operation();
 		} finally {
-			if (timeoutId !== undefined) {
-				window.clearTimeout(timeoutId);
+			this.batchDepth--;
+			if (this.batchDepth === 0 && this.dirtyCount > 0) {
+				await this.flush();
 			}
+		}
+	}
+
+	async flush(): Promise<void> {
+		this.dirtyCount = 0;
+		const snapshot = JSON.stringify(this.data);
+		const next = this.writeChain.then(() =>
+			this.vault.writePluginFile(JOURNAL_FILENAME, snapshot),
+		);
+		this.writeChain = next.catch(() => {});
+		await next;
+	}
+
+	private async markDirty(): Promise<void> {
+		this.dirtyCount++;
+		if (this.batchDepth === 0 || this.dirtyCount >= BATCH_FLUSH_EVERY) {
+			await this.flush();
 		}
 	}
 
 	async setStateRecord(record: SyncStateRecord): Promise<void> {
-		await this.withDb('saving state record', (db) => db.put('stateRecords', record));
+		this.ensureReady();
+		this.data.records[record.path] = { ...record };
+		await this.markDirty();
 	}
 
 	async deleteStateRecord(path: string): Promise<void> {
-		await this.withDb('deleting state record', (db) => db.delete('stateRecords', path));
+		this.ensureReady();
+		if (!(path in this.data.records)) return;
+		delete this.data.records[path];
+		await this.markDirty();
+	}
+
+	async getStateRecord(path: string): Promise<SyncStateRecord | undefined> {
+		this.ensureReady();
+		const record = this.data.records[path];
+		return record ? { ...record } : undefined;
 	}
 
 	async getAllStateRecords(): Promise<SyncStateRecord[]> {
-		return await this.withDb('reading state records', (db) => db.getAll('stateRecords'));
+		this.ensureReady();
+		return Object.values(this.data.records).map((record) => ({ ...record }));
 	}
 
 	async setConflict(record: ConflictRecord): Promise<void> {
-		await this.withDb('saving conflict record', (db) => db.put('conflicts', record));
+		this.ensureReady();
+		this.data.conflicts[record.path] = { ...record };
+		// Flush conflict records immediately (even inside a batch) so a REMOTE_
+		// artifact can never exist on disk without a durable conflict record.
+		await this.flush();
 	}
 
 	async deleteConflict(path: string): Promise<void> {
-		await this.withDb('deleting conflict record', (db) => db.delete('conflicts', path));
+		this.ensureReady();
+		if (!(path in this.data.conflicts)) return;
+		delete this.data.conflicts[path];
+		await this.markDirty();
+	}
+
+	async getConflict(path: string): Promise<ConflictRecord | undefined> {
+		this.ensureReady();
+		const record = this.data.conflicts[path];
+		return record ? { ...record } : undefined;
 	}
 
 	async getAllConflicts(): Promise<ConflictRecord[]> {
-		return await this.withDb('reading conflict records', (db) => db.getAll('conflicts'));
+		this.ensureReady();
+		return Object.values(this.data.conflicts).map((record) => ({ ...record }));
 	}
 
 	async getMetadata(key: string): Promise<SyncJournalMetadataValue | undefined> {
-		return await this.withDb('reading journal metadata', (db) => db.get('metadata', key));
+		this.ensureReady();
+		return this.data.metadata[key];
 	}
 
 	async setMetadata(key: string, value: SyncJournalMetadataValue): Promise<void> {
-		await this.withDb('saving journal metadata', (db) => db.put('metadata', value, key));
+		this.ensureReady();
+		this.data.metadata[key] = value;
+		await this.markDirty();
 	}
 
-	/** Atomically wipe all stores and re-stamp the destination fingerprint (journal reset). */
+	/** Atomically wipe all state, clear any corruption flag, and stamp the destination fingerprint. */
 	async resetForDestination(destinationFingerprint: string): Promise<void> {
-		await this.withDb('resetting sync journal', async (db) => {
-			const tx = db.transaction(['stateRecords', 'conflicts', 'metadata'], 'readwrite');
-			await Promise.all([
-				tx.objectStore('stateRecords').clear(),
-				tx.objectStore('conflicts').clear(),
-				tx.objectStore('metadata').clear(),
-				tx.objectStore('metadata').put(destinationFingerprint, DESTINATION_FINGERPRINT_KEY),
-			]);
-			await tx.done;
-		});
+		if (!this.initialized) {
+			throw new Error('SyncJournal not initialized. Call initialize() first.');
+		}
+		this.corruptionError = null;
+		this.data = {
+			version: JOURNAL_VERSION,
+			records: {},
+			conflicts: {},
+			metadata: { [DESTINATION_FINGERPRINT_KEY]: destinationFingerprint },
+		};
+		await this.flush();
 	}
 
 	close(): void {
 		this.initialized = false;
-		this.opening = null;
-		if (this.db) {
-			this.db.close();
-			this.db = null;
-		}
 	}
 }

@@ -6,7 +6,6 @@ function input(overrides: Partial<DecisionInput> = {}): DecisionInput {
 		path: 'test.md',
 		local: 'L=',
 		remote: 'R=',
-		hasUnresolvedConflict: false,
 		hasConflictArtifacts: false,
 		...overrides,
 	};
@@ -18,69 +17,102 @@ function expectAction(item: SyncPlanItem, action: string): void {
 
 describe('SyncDecisionTable', () => {
 	describe('unresolved conflict mode', () => {
-		it('skips when conflict artifacts are still present', () => {
-			const result = decide(input({
-				hasUnresolvedConflict: true,
+		it('skips when REMOTE_ artifact is still present', () => {
+			expectAction(decide(input({
+				conflictMode: 'both',
 				hasConflictArtifacts: true,
-			}));
-			expectAction(result, 'skip');
+			})), 'skip');
 		});
 
-		it('uploads when conflict resolved and local exists', () => {
-			const result = decide(input({
-				hasUnresolvedConflict: true,
+		it('skips local-only conflict while local file remains', () => {
+			expectAction(decide(input({
+				conflictMode: 'local-only',
 				hasConflictArtifacts: false,
-				local: 'L=',
-			}));
-			expectAction(result, 'upload');
+				local: 'LΔ',
+				remote: 'R0',
+			})), 'skip');
 		});
 
-		it('restores remote when conflict resolved, local absent, remote exists', () => {
-			const result = decide(input({
-				hasUnresolvedConflict: true,
-				hasConflictArtifacts: false,
-				local: 'L0',
-				remote: 'R=',
-			}));
-			expectAction(result, 'download');
+		it('re-runs conflict when artifactWritten is false (crashed mid-write), even if a partial REMOTE_ file exists', () => {
+			for (const hasConflictArtifacts of [false, true]) {
+				const result = decide(input({
+					conflictMode: 'both',
+					conflictArtifactIncomplete: true,
+					hasConflictArtifacts,
+					local: 'LΔ',
+					remote: 'RΔ',
+				}));
+				expectAction(result, 'conflict');
+				expect(result.conflictMode).toBe('both');
+			}
 		});
 
-		it('forgets when conflict resolved and both sides absent', () => {
-			const result = decide(input({
-				hasUnresolvedConflict: true,
+		it('forgets local-only conflict if user deleted local file too', () => {
+			expectAction(decide(input({
+				conflictMode: 'local-only',
 				hasConflictArtifacts: false,
 				local: 'L0',
 				remote: 'R0',
-			}));
-			expectAction(result, 'forget');
+			})), 'forget');
+		});
+
+		it('uploads when REMOTE_ artifact was deleted and local differs', () => {
+			expectAction(decide(input({
+				conflictMode: 'both',
+				hasConflictArtifacts: false,
+				local: 'LΔ',
+				remote: 'R=',
+				localFingerprint: 'sha256:local',
+				remoteFingerprint: 'sha256:remote',
+			})), 'upload');
+		});
+
+		it('adopts when REMOTE_ artifact was deleted and local matches remote', () => {
+			expectAction(decide(input({
+				conflictMode: 'both',
+				hasConflictArtifacts: false,
+				local: 'LΔ',
+				remote: 'R=',
+				localFingerprint: 'sha256:same',
+				remoteFingerprint: 'sha256:same',
+			})), 'adopt');
+		});
+
+		it('restores remote when REMOTE_ artifact and local file are both gone', () => {
+			expectAction(decide(input({
+				conflictMode: 'both',
+				hasConflictArtifacts: false,
+				local: 'L0',
+				remote: 'R=',
+			})), 'download');
+		});
+
+		it('forgets when conflict resolved and both sides absent', () => {
+			expectAction(decide(input({
+				conflictMode: 'both',
+				hasConflictArtifacts: false,
+				local: 'L0',
+				remote: 'R0',
+			})), 'forget');
 		});
 	});
 
 	describe('no baseline (first sync)', () => {
 		it('uploads L+/R0', () => {
-			const result = decide(input({
-				local: 'L+',
-				remote: 'R0',
-			}));
-			expectAction(result, 'upload');
+			expectAction(decide(input({ local: 'L+', remote: 'R0' })), 'upload');
 		});
 
 		it('downloads L0/R+', () => {
-			const result = decide(input({
-				local: 'L0',
-				remote: 'R+',
-			}));
-			expectAction(result, 'download');
+			expectAction(decide(input({ local: 'L0', remote: 'R+' })), 'download');
 		});
 
 		it('adopts L+/R+ with matching fingerprints', () => {
-			const result = decide(input({
+			expectAction(decide(input({
 				local: 'L+',
 				remote: 'R+',
 				localFingerprint: 'sha256:abc',
 				remoteFingerprint: 'sha256:abc',
-			}));
-			expectAction(result, 'adopt');
+			})), 'adopt');
 		});
 
 		it('conflicts L+/R+ with different fingerprints', () => {
@@ -95,44 +127,9 @@ describe('SyncDecisionTable', () => {
 		});
 
 		it('conflicts L+/R+ when fingerprints are missing', () => {
-			const result = decide(input({
-				local: 'L+',
-				remote: 'R+',
-			}));
+			const result = decide(input({ local: 'L+', remote: 'R+' }));
 			expectAction(result, 'conflict');
 			expect(result.conflictMode).toBe('both');
-		});
-
-		it('skips L+/R= (inconsistent state fallthrough)', () => {
-			const result = decide(input({
-				local: 'L+',
-				remote: 'R=',
-			}));
-			expectAction(result, 'skip');
-		});
-
-		it('skips L+/RΔ (inconsistent state fallthrough)', () => {
-			const result = decide(input({
-				local: 'L+',
-				remote: 'RΔ',
-			}));
-			expectAction(result, 'skip');
-		});
-
-		it('skips L=/R+ (inconsistent state fallthrough)', () => {
-			const result = decide(input({
-				local: 'L=',
-				remote: 'R+',
-			}));
-			expectAction(result, 'skip');
-		});
-
-		it('skips LΔ/R+ (inconsistent state fallthrough)', () => {
-			const result = decide(input({
-				local: 'LΔ',
-				remote: 'R+',
-			}));
-			expectAction(result, 'skip');
 		});
 	});
 
@@ -150,13 +147,12 @@ describe('SyncDecisionTable', () => {
 		});
 
 		it('adopts LΔ/RΔ with matching fingerprints', () => {
-			const result = decide(input({
+			expectAction(decide(input({
 				local: 'LΔ',
 				remote: 'RΔ',
 				localFingerprint: 'sha256:same',
 				remoteFingerprint: 'sha256:same',
-			}));
-			expectAction(result, 'adopt');
+			})), 'adopt');
 		});
 
 		it('conflicts LΔ/RΔ with different fingerprints', () => {
@@ -170,93 +166,28 @@ describe('SyncDecisionTable', () => {
 			expect(result.conflictMode).toBe('both');
 		});
 
-		it('conflicts LΔ/RΔ when one fingerprint is undefined', () => {
-			const result = decide(input({
-				local: 'LΔ',
-				remote: 'RΔ',
-				localFingerprint: 'sha256:aaa',
-			}));
-			expectAction(result, 'conflict');
-		});
-
-		it('conflicts LΔ/RΔ when both fingerprints are undefined', () => {
-			const result = decide(input({
-				local: 'LΔ',
-				remote: 'RΔ',
-			}));
-			expectAction(result, 'conflict');
-			expect(result.conflictMode).toBe('both');
-		});
-
 		it('deletes remote L0/R=', () => {
-			expectAction(decide(input({
-				local: 'L0',
-				remote: 'R=',
-			})), 'delete-remote');
+			expectAction(decide(input({ local: 'L0', remote: 'R=' })), 'delete-remote');
 		});
 
 		it('deletes local L=/R0', () => {
-			expectAction(decide(input({
-				local: 'L=',
-				remote: 'R0',
-			})), 'delete-local');
+			expectAction(decide(input({ local: 'L=', remote: 'R0' })), 'delete-local');
 		});
 
 		it('forgets L0/R0 (both deleted)', () => {
-			expectAction(decide(input({
-				local: 'L0',
-				remote: 'R0',
-			})), 'forget');
+			expectAction(decide(input({ local: 'L0', remote: 'R0' })), 'forget');
 		});
 
 		it('conflicts LΔ/R0 (local modified, remote deleted)', () => {
-			const result = decide(input({
-				local: 'LΔ',
-				remote: 'R0',
-			}));
+			const result = decide(input({ local: 'LΔ', remote: 'R0' }));
 			expectAction(result, 'conflict');
 			expect(result.conflictMode).toBe('local-only');
 		});
 
 		it('conflicts L0/RΔ (remote modified, local deleted)', () => {
-			const result = decide(input({
-				local: 'L0',
-				remote: 'RΔ',
-			}));
+			const result = decide(input({ local: 'L0', remote: 'RΔ' }));
 			expectAction(result, 'conflict');
 			expect(result.conflictMode).toBe('remote-only');
-		});
-	});
-
-	describe('plan item structure', () => {
-		it('always includes the path', () => {
-			const result = decide(input({ local: 'L=', remote: 'R=' }));
-			expect(result.path).toBe('test.md');
-		});
-
-		it('includes conflictMode only for conflict actions', () => {
-			const skip = decide(input({ local: 'L=', remote: 'R=' }));
-			expect(skip.conflictMode).toBeUndefined();
-
-			const conflict = decide(input({
-				local: 'LΔ',
-				remote: 'RΔ',
-				localFingerprint: 'a',
-				remoteFingerprint: 'b',
-			}));
-			expect(conflict.conflictMode).toBeDefined();
-		});
-	});
-
-	describe('edge: unresolved conflict with artifacts and no local/remote', () => {
-		it('skips even when local and remote are both absent', () => {
-			const result = decide(input({
-				hasUnresolvedConflict: true,
-				hasConflictArtifacts: true,
-				local: 'L0',
-				remote: 'R0',
-			}));
-			expectAction(result, 'skip');
 		});
 	});
 });

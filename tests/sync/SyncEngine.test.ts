@@ -35,8 +35,11 @@ interface MockJournal {
 	getMetadata: jest.Mock<Promise<string | number | boolean | undefined>, [string]>;
 	setMetadata: jest.Mock<Promise<void>, [string, string | number | boolean]>;
 	resetForDestination: jest.Mock<Promise<void>, [string]>;
+	getConflict: jest.Mock<Promise<ConflictRecord | undefined>, [string]>;
 	getAllConflicts: jest.Mock<Promise<ConflictRecord[]>, []>;
 	deleteConflict: jest.Mock<Promise<void>, [string]>;
+	setStateRecord: jest.Mock<Promise<void>, [unknown]>;
+	deleteStateRecord: jest.Mock<Promise<void>, [string]>;
 }
 
 interface MockS3Provider {
@@ -124,7 +127,7 @@ function createEngineContext(overrides: Partial<S3SyncSettings> = {}): EngineCon
 	const journal: MockJournal = {
 		getMetadata: jest.fn(async (key: string) => {
 			if (key === 'destinationFingerprint') {
-				return JSON.stringify({ bucket: settings.bucket, region: settings.region });
+				return JSON.stringify({ bucket: settings.bucket, region: settings.region, prefix: '' });
 			}
 			if (key === 'lastSuccessfulSyncAt') {
 				return 111;
@@ -133,8 +136,11 @@ function createEngineContext(overrides: Partial<S3SyncSettings> = {}): EngineCon
 		}),
 		setMetadata: jest.fn().mockResolvedValue(undefined),
 		resetForDestination: jest.fn().mockResolvedValue(undefined),
+		getConflict: jest.fn().mockResolvedValue(undefined),
 		getAllConflicts: jest.fn().mockResolvedValue([]),
 		deleteConflict: jest.fn().mockResolvedValue(undefined),
+		setStateRecord: jest.fn().mockResolvedValue(undefined),
+		deleteStateRecord: jest.fn().mockResolvedValue(undefined),
 	};
 	const planner: MockPlanner = {
 		buildPlan: jest.fn().mockResolvedValue(createPlan()),
@@ -280,7 +286,7 @@ describe('SyncEngine', () => {
 			expect(context.journal.setMetadata).toHaveBeenNthCalledWith(
 				1,
 				'destinationFingerprint',
-				JSON.stringify({ bucket: context.settings.bucket, region: context.settings.region }),
+				JSON.stringify({ bucket: context.settings.bucket, region: context.settings.region, prefix: '' }),
 			);
 			expect(context.journal.setMetadata).toHaveBeenNthCalledWith(2, 'lastSuccessfulSyncAt', 12_345);
 			nowSpy.mockRestore();
@@ -398,7 +404,7 @@ describe('SyncEngine', () => {
 			]));
 			context.journal.getMetadata.mockImplementation(async (key: string) => {
 				if (key === 'destinationFingerprint') {
-					return JSON.stringify({ bucket: context.settings.bucket, region: context.settings.region });
+					return JSON.stringify({ bucket: context.settings.bucket, region: context.settings.region, prefix: '' });
 				}
 				if (key === 'lastSuccessfulSyncAt') {
 					return undefined;
@@ -504,7 +510,7 @@ describe('SyncEngine', () => {
 				await context.engine.resetJournalForCurrentDestination();
 
 				expect(context.journal.resetForDestination).toHaveBeenCalledWith(
-					JSON.stringify({ bucket: 'vault-b', region: 'us-west-2' }),
+					JSON.stringify({ bucket: 'vault-b', region: 'us-west-2', prefix: '' }),
 				);
 			});
 
@@ -536,13 +542,13 @@ describe('SyncEngine', () => {
 			});
 		});
 
-		describe('resolveAllConflicts', () => {
-			it('keeps remote copies, trashes local copies, and clears conflict records', async () => {
+		describe('conflict resolution (all 6 mode x choice paths)', () => {
+			it('both + remote: trashes local, renames REMOTE_ to path, clears conflict', async () => {
 				const context = createEngineContext();
-				const localCopy: VaultFile = { path: 'notes/LOCAL_a.md', stat: { mtime: 1, size: 5 } };
+				const localFile: VaultFile = { path: 'notes/a.md', stat: { mtime: 1, size: 5 } };
 				const remoteCopy: VaultFile = { path: 'notes/REMOTE_a.md', stat: { mtime: 2, size: 6 } };
 				const files = new Map<string, VaultFile>([
-					[localCopy.path, localCopy],
+					[localFile.path, localFile],
 					[remoteCopy.path, remoteCopy],
 				]);
 				jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
@@ -550,25 +556,25 @@ describe('SyncEngine', () => {
 					{
 						path: 'notes/a.md',
 						mode: 'both',
-						localArtifactPath: 'notes/LOCAL_a.md',
 						remoteArtifactPath: 'notes/REMOTE_a.md',
+						remoteEtag: 'etag-r',
 					},
 				]);
 
 				const resolved = await context.engine.resolveAllConflicts('remote');
 
 				expect(resolved).toBe(1);
-				expect(context.app.trashFile).toHaveBeenCalledWith(localCopy);
+				expect(context.app.trashFile).toHaveBeenCalledWith(localFile);
 				expect(context.app.rename).toHaveBeenCalledWith(remoteCopy, 'notes/a.md');
 				expect(context.journal.deleteConflict).toHaveBeenCalledWith('notes/a.md');
 			});
 
-			it('keeps local copies, trashes remote copies, and retains conflict record so next sync uploads', async () => {
+			it('both + local: trashes REMOTE_, keeps local in place, stamps remoteEtag so next sync uploads', async () => {
 				const context = createEngineContext();
-				const localCopy: VaultFile = { path: 'notes/LOCAL_a.md', stat: { mtime: 1, size: 5 } };
+				const localFile: VaultFile = { path: 'notes/a.md', stat: { mtime: 1, size: 5 } };
 				const remoteCopy: VaultFile = { path: 'notes/REMOTE_a.md', stat: { mtime: 2, size: 6 } };
 				const files = new Map<string, VaultFile>([
-					[localCopy.path, localCopy],
+					[localFile.path, localFile],
 					[remoteCopy.path, remoteCopy],
 				]);
 				jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
@@ -576,8 +582,8 @@ describe('SyncEngine', () => {
 					{
 						path: 'notes/a.md',
 						mode: 'both',
-						localArtifactPath: 'notes/LOCAL_a.md',
 						remoteArtifactPath: 'notes/REMOTE_a.md',
+						remoteEtag: 'etag-r',
 					},
 				]);
 
@@ -585,8 +591,77 @@ describe('SyncEngine', () => {
 
 				expect(resolved).toBe(1);
 				expect(context.app.trashFile).toHaveBeenCalledWith(remoteCopy);
-				expect(context.app.rename).toHaveBeenCalledWith(localCopy, 'notes/a.md');
-				expect(context.journal.deleteConflict).not.toHaveBeenCalled();
+				expect(context.app.rename).not.toHaveBeenCalled();
+				expect(context.journal.setStateRecord).toHaveBeenCalledWith({
+					path: 'notes/a.md',
+					contentFingerprint: '',
+					localMtime: 0,
+					localSize: -1,
+					remoteEtag: 'etag-r',
+				});
+				expect(context.journal.deleteConflict).toHaveBeenCalledWith('notes/a.md');
+			});
+
+			it('remote-only + local: trashes REMOTE_ and stamps remote baseline so next sync deletes remote instead of restoring it', async () => {
+				const context = createEngineContext();
+				const remoteCopy: VaultFile = { path: 'notes/REMOTE_a.md', stat: { mtime: 2, size: 6 } };
+				const files = new Map<string, VaultFile>([[remoteCopy.path, remoteCopy]]);
+				jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
+				context.journal.getAllConflicts.mockResolvedValue([
+					{
+						path: 'notes/a.md',
+						mode: 'remote-only',
+						remoteArtifactPath: 'notes/REMOTE_a.md',
+						remoteEtag: 'etag-r',
+						remoteFingerprint: 'sha256:remote',
+					},
+				]);
+
+				const resolved = await context.engine.resolveAllConflicts('local');
+
+				expect(resolved).toBe(1);
+				expect(context.app.trashFile).toHaveBeenCalledWith(remoteCopy);
+				expect(context.journal.setStateRecord).toHaveBeenCalledWith({
+					path: 'notes/a.md',
+					contentFingerprint: 'sha256:remote',
+					localMtime: 0,
+					localSize: -1,
+					remoteEtag: 'etag-r',
+				});
+				expect(context.journal.deleteConflict).toHaveBeenCalledWith('notes/a.md');
+			});
+
+			it('local-only + remote: trashes local file and clears baseline + conflict', async () => {
+				const context = createEngineContext();
+				const localFile: VaultFile = { path: 'notes/a.md', stat: { mtime: 1, size: 5 } };
+				const files = new Map<string, VaultFile>([[localFile.path, localFile]]);
+				jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
+				context.journal.getConflict.mockResolvedValue({
+					path: 'notes/a.md',
+					mode: 'local-only',
+				});
+
+				const resolved = await context.engine.resolveConflict('notes/a.md', 'remote');
+
+				expect(resolved).toBe(true);
+				expect(context.app.trashFile).toHaveBeenCalledWith(localFile);
+				expect(context.journal.deleteStateRecord).toHaveBeenCalledWith('notes/a.md');
+				expect(context.journal.deleteConflict).toHaveBeenCalledWith('notes/a.md');
+			});
+
+			it('local-only + local: keeps local file and clears baseline + conflict so next sync uploads', async () => {
+				const context = createEngineContext();
+				context.journal.getConflict.mockResolvedValue({
+					path: 'notes/a.md',
+					mode: 'local-only',
+				});
+
+				const resolved = await context.engine.resolveConflict('notes/a.md', 'local');
+
+				expect(resolved).toBe(true);
+				expect(context.app.trashFile).not.toHaveBeenCalled();
+				expect(context.journal.deleteStateRecord).toHaveBeenCalledWith('notes/a.md');
+				expect(context.journal.deleteConflict).toHaveBeenCalledWith('notes/a.md');
 			});
 		});
 	});

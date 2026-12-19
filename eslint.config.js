@@ -34,6 +34,7 @@ export default tseslint.config(
 		"dist",
 		"coverage",
 		"tests",
+		"cli",
 		"esbuild.config.mjs",
 		"eslint.config.js",
 		"main.js",

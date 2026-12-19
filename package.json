@@ -1,12 +1,16 @@
 {
 	"name": "s3-sync",
-	"version": "0.2.1",
+	"version": "0.3.0",
 	"description": "Minimal AWS S3 sync plugin for Obsidian.",
 	"main": "main.js",
+	"bin": {
+		"s3-sync": "dist/s3-sync-cli.mjs"
+	},
 	"type": "module",
 	"scripts": {
 		"dev": "node esbuild.config.mjs",
-		"build": "tsc -p tsconfig.test.json && node esbuild.config.mjs production",
+		"build": "tsc -p tsconfig.test.json && node esbuild.config.mjs production && npm run build:cli",
+		"build:cli": "esbuild cli/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/s3-sync-cli.mjs && chmod +x dist/s3-sync-cli.mjs",
 		"lint": "eslint .",
 		"test": "jest",
 		"test:watch": "jest --watch"
@@ -30,8 +34,5 @@
 		"ts-jest": "^29.1.2",
 		"typescript": "^5.8.3",
 		"typescript-eslint": "8.35.1"
-	},
-	"dependencies": {
-		"idb": "^8.0.1"
 	}
 }

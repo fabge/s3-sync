@@ -1,21 +1,29 @@
-/** Read-only sync planner. Hashes content only after mtime/size and ETag fast paths fail. */
+/** Read-only sync planner with NFC path normalization, prefetch reuse, and rename detection. */
 
 import {
 	ConflictRecord,
 	DecisionInput,
 	LocalClassification,
 	RemoteClassification,
+	S3DownloadResult,
 	S3HeadResult,
 	S3ObjectInfo,
 	S3SyncSettings,
-	VaultFile,
-	VaultLike,
 	SyncPlanItem,
 	SyncProgressCallback,
 	SyncStateRecord,
+	VaultFile,
+	VaultLike,
 } from '../types';
 import { normalizeEntityTag } from '../utils/etags';
-import { isHiddenPath, matchesAnyGlob, pathSegments, remoteToLocal } from '../utils/paths';
+import {
+	isHiddenPath,
+	matchesAnyGlob,
+	normalizePath,
+	normalizePrefix,
+	pathSegments,
+	remoteToLocal,
+} from '../utils/paths';
 import { isNeverSyncable } from '../vault/hiddenPaths';
 import { readVaultFile } from '../utils/vaultFiles';
 import { fingerprint } from '../utils/fingerprint';
@@ -30,11 +38,15 @@ interface LocalSnapshot {
 }
 
 interface RemoteSnapshot {
+	/** Relative key as stored in S3 (may be NFD on legacy buckets). */
+	relativeKey: string;
 	objectInfo: S3ObjectInfo;
 	head?: S3HeadResult;
+	downloaded?: S3DownloadResult;
 }
 
 interface PathContext {
+	/** Canonical NFC path. */
 	path: string;
 	local?: LocalSnapshot;
 	remote?: RemoteSnapshot;
@@ -47,14 +59,7 @@ interface PathContext {
 
 export interface SyncPlan {
 	items: SyncPlanItem[];
-	/**
-	 * In-scope files with a journal baseline. Denominator for the
-	 * change-protection threshold so churn is measured against what's already
-	 * synced — a first sync (no baselines) skips the check, and bulk downloads
-	 * into a fresh vault aren't falsely blocked.
-	 */
 	syncedFileCount: number;
-	/** Baselined files the plan would change (uploads/downloads/deletes/conflicts). */
 	changedSyncedFileCount: number;
 }
 
@@ -69,7 +74,8 @@ export class SyncPlanner {
 	) {}
 
 	async buildPlan(onProgress?: SyncProgressCallback): Promise<SyncPlan> {
-		const contexts = [...(await this.discoverState()).values()];
+		const contextMap = await this.discoverState();
+		const contexts = [...contextMap.values()];
 		const items: SyncPlanItem[] = [];
 		let syncedFileCount = 0;
 		let changedSyncedFileCount = 0;
@@ -103,16 +109,27 @@ export class SyncPlanner {
 					const local = await this.classifyLocal(ctx);
 					const remote = await this.classifyRemote(ctx);
 
-					if (!ctx.baseline && local === 'L+' && remote === 'R+') {
+					// Compute fingerprints when both sides exist without a baseline, or when a
+					// conflict artifact was removed and we want to adopt if identical.
+					const needsComparison =
+						(!ctx.baseline && local === 'L+' && remote === 'R+')
+						|| (ctx.conflict !== undefined && !ctx.hasConflictArtifacts && local !== 'L0' && remote !== 'R0');
+					if (needsComparison) {
 						await this.computeLocalFingerprint(ctx);
 						await this.ensureRemoteFingerprint(ctx);
 					}
+
+					const conflictArtifactIncomplete =
+						ctx.conflict !== undefined
+						&& (ctx.conflict.mode === 'both' || ctx.conflict.mode === 'remote-only')
+						&& ctx.conflict.artifactWritten === false;
 
 					const input: DecisionInput = {
 						path: ctx.path,
 						local,
 						remote,
-						hasUnresolvedConflict: ctx.conflict !== undefined,
+						conflictMode: ctx.conflict?.mode,
+						conflictArtifactIncomplete,
 						hasConflictArtifacts: ctx.hasConflictArtifacts,
 						localFingerprint: ctx.localFingerprint,
 						remoteFingerprint: ctx.remoteFingerprint,
@@ -120,12 +137,38 @@ export class SyncPlanner {
 
 					const item = decide(input);
 
+					// Manual conflict resolution (user deleted REMOTE_ file): if another device
+					// edited the remote object again after the conflict was recorded, re-conflict
+					// instead of silently overwriting the newer remote edit.
+					if (
+						item.action === 'upload'
+						&& ctx.conflict?.remoteEtag
+						&& ctx.remote?.objectInfo.etag
+						&& normalizeEntityTag(ctx.remote.objectInfo.etag) !== ctx.conflict.remoteEtag
+					) {
+						item.action = 'conflict';
+						item.conflictMode = 'both';
+					}
+
 					if (item.action !== 'skip') {
-						if (ctx.remote?.objectInfo.etag) {
-							item.expectedRemoteEtag = normalizeEntityTag(ctx.remote.objectInfo.etag);
+						if (ctx.local && ctx.local.file.path !== ctx.path) {
+							item.localPath = ctx.local.file.path;
 						}
-						if (!ctx.remote) {
+						if (ctx.remote) {
+							if (ctx.remote.relativeKey !== ctx.path) {
+								item.remoteKey = ctx.remote.relativeKey;
+							}
+							if (ctx.remote.objectInfo.etag) {
+								item.expectedRemoteEtag = normalizeEntityTag(ctx.remote.objectInfo.etag);
+							}
+							if (ctx.remote.downloaded) {
+								item.prefetchedRemote = ctx.remote.downloaded;
+							}
+						} else {
 							item.expectRemoteAbsent = true;
+						}
+						if (ctx.localFingerprint) {
+							item.localFingerprint = ctx.localFingerprint;
 						}
 						this.attachLocalPreconditions(item, ctx);
 						if (ctx.baseline && item.action !== 'adopt' && item.action !== 'forget') {
@@ -149,23 +192,93 @@ export class SyncPlanner {
 		const firstError = errors.find((error): error is Error => error !== undefined);
 		if (firstError) throw firstError;
 
+		const { mergedItems, renamesDetected } = await this.pairRenames(items, contextMap);
+		changedSyncedFileCount = Math.max(0, changedSyncedFileCount - renamesDetected);
+
 		return {
-			items: this.sortPlan(items),
+			items: this.sortPlan(mergedItems),
 			syncedFileCount,
 			changedSyncedFileCount,
 		};
 	}
 
+	/**
+	 * Pair `delete-remote` + brand-new `upload` items with identical content
+	 * fingerprints into `rename-remote` (`CopyObject` + conditional `DELETE`).
+	 */
+	private async pairRenames(
+		items: SyncPlanItem[],
+		contextMap: Map<string, PathContext>,
+	): Promise<{ mergedItems: SyncPlanItem[]; renamesDetected: number }> {
+		const deletesByFp = new Map<string, SyncPlanItem[]>();
+		const newUploads: SyncPlanItem[] = [];
+
+		for (const item of items) {
+			if (item.action === 'delete-remote') {
+				const fp = contextMap.get(item.path)?.baseline?.contentFingerprint;
+				if (fp) {
+					const list = deletesByFp.get(fp) ?? [];
+					list.push(item);
+					deletesByFp.set(fp, list);
+				}
+			} else if (item.action === 'upload' && item.expectRemoteAbsent) {
+				newUploads.push(item);
+			}
+		}
+
+		if (deletesByFp.size === 0 || newUploads.length === 0) {
+			return { mergedItems: items, renamesDetected: 0 };
+		}
+
+		const consumed = new Set<SyncPlanItem>();
+		const renames: SyncPlanItem[] = [];
+
+		for (const upload of newUploads) {
+			const ctx = contextMap.get(upload.path);
+			if (!ctx?.local) continue;
+			const fp = await this.computeLocalFingerprint(ctx);
+			upload.localFingerprint = fp;
+
+			const matchingDeletes = deletesByFp.get(fp);
+			const deleteItem = matchingDeletes?.shift();
+			if (!deleteItem) continue;
+
+			consumed.add(deleteItem);
+			consumed.add(upload);
+			renames.push({
+				path: upload.path,
+				action: 'rename-remote',
+				localPath: upload.localPath,
+				expectRemoteAbsent: true,
+				expectedLocalMtime: upload.expectedLocalMtime,
+				expectedLocalSize: upload.expectedLocalSize,
+				localFingerprint: fp,
+				renameFromPath: deleteItem.path,
+				renameFromRemoteKey: deleteItem.remoteKey ?? deleteItem.path,
+				renameFromEtag: deleteItem.expectedRemoteEtag,
+			});
+		}
+
+		if (renames.length === 0) {
+			return { mergedItems: items, renamesDetected: 0 };
+		}
+
+		const mergedItems = items.filter((item) => !consumed.has(item));
+		mergedItems.push(...renames);
+		return { mergedItems, renamesDetected: renames.length };
+	}
+
 	private async discoverState(): Promise<Map<string, PathContext>> {
 		const contexts = new Map<string, PathContext>();
 		const conflictArtifacts = new Map<string, string>();
+		const normalizedPrefix = normalizePrefix(this.settings.prefix);
 
 		const remoteObjectsPromise = this.s3Provider.listObjects();
 		const baselinesPromise = this.journal.getAllStateRecords();
 		const conflicts = await this.journal.getAllConflicts();
 		const hiddenPatterns = new Set(this.settings.includeHiddenPaths);
 		for (const conflict of conflicts) {
-			for (const path of [conflict.path, conflict.localArtifactPath, conflict.remoteArtifactPath]) {
+			for (const path of [conflict.path, conflict.remoteArtifactPath]) {
 				const root = path ? pathSegments(path)[0] : undefined;
 				if (root?.startsWith('.')) hiddenPatterns.add(`${root}/**`);
 			}
@@ -176,46 +289,54 @@ export class SyncPlanner {
 			baselinesPromise,
 		]);
 
-		// Conflict records are processed even for excluded paths so they can
-		// still resolve (typically to a forget) instead of lingering forever,
-		// and so their artifacts are never treated as ordinary files.
 		for (const conflict of conflicts) {
-			this.getOrCreate(contexts, conflict.path).conflict = conflict;
-			if (conflict.localArtifactPath) {
-				conflictArtifacts.set(conflict.localArtifactPath, conflict.path);
-			}
+			const canonical = normalizePath(conflict.path);
+			this.getOrCreate(contexts, canonical).conflict = conflict;
 			if (conflict.remoteArtifactPath) {
-				conflictArtifacts.set(conflict.remoteArtifactPath, conflict.path);
+				conflictArtifacts.set(normalizePath(conflict.remoteArtifactPath), canonical);
 			}
 		}
 
 		for (const file of [...this.vault.getFiles(), ...hiddenFiles]) {
-			const conflictPath = conflictArtifacts.get(file.path);
+			const canonical = normalizePath(file.path);
+			const conflictPath = conflictArtifacts.get(canonical);
 			if (conflictPath) {
-				// Reported even for an excluded path. The artifacts are real
-				// files the user can still delete, and that deletion is how a
-				// conflict on an excluded path resolves.
 				this.getOrCreate(contexts, conflictPath).hasConflictArtifacts = true;
 				continue;
 			}
 
-			if (this.shouldExclude(file.path)) continue;
+			if (this.shouldExclude(canonical)) continue;
 
-			const ctx = this.getOrCreate(contexts, file.path);
+			const ctx = this.getOrCreate(contexts, canonical);
+			if (ctx.local && ctx.local.file.path !== file.path) {
+				throw new Error(
+					`Unicode path collision: "${ctx.local.file.path}" and "${file.path}" normalize to the same path "${canonical}". Rename one before syncing.`,
+				);
+			}
 			ctx.local = { file, mtime: file.stat.mtime, size: file.stat.size };
 		}
 
 		for (const obj of remoteObjects) {
-			const localPath = remoteToLocal(obj.key);
-			if (!localPath || this.shouldExclude(localPath)) continue;
+			const canonical = remoteToLocal(obj.key, normalizedPrefix);
+			if (!canonical || this.shouldExclude(canonical)) continue;
 
-			const ctx = this.getOrCreate(contexts, localPath);
-			ctx.remote = { objectInfo: { ...obj, etag: normalizeEntityTag(obj.etag) } };
+			const relativeKey = normalizedPrefix
+				? obj.key.slice(normalizedPrefix.length)
+				: obj.key;
+			const ctx = this.getOrCreate(contexts, canonical);
+			// If both NFC and NFD keys somehow exist remotely, prefer the canonical NFC key.
+			if (!ctx.remote || relativeKey === canonical) {
+				ctx.remote = {
+					relativeKey,
+					objectInfo: { ...obj, etag: normalizeEntityTag(obj.etag) },
+				};
+			}
 		}
 
 		for (const baseline of baselines) {
-			if (this.shouldExclude(baseline.path)) continue;
-			this.getOrCreate(contexts, baseline.path).baseline = baseline;
+			const canonical = normalizePath(baseline.path);
+			if (this.shouldExclude(canonical)) continue;
+			this.getOrCreate(contexts, canonical).baseline = baseline;
 		}
 
 		return contexts;
@@ -225,7 +346,11 @@ export class SyncPlanner {
 		if (!ctx.local) return 'L0';
 		if (!ctx.baseline) return 'L+';
 
-		if (ctx.local.mtime === ctx.baseline.localMtime && ctx.local.size === ctx.baseline.localSize) {
+		if (
+			ctx.baseline.contentFingerprint.length > 0
+			&& ctx.local.mtime === ctx.baseline.localMtime
+			&& ctx.local.size === ctx.baseline.localSize
+		) {
 			return 'L=';
 		}
 
@@ -261,8 +386,9 @@ export class SyncPlanner {
 		if (ctx.remoteFingerprint) return;
 		if (!ctx.remote) return;
 
+		const key = ctx.remote.relativeKey;
 		if (!ctx.remote.head) {
-			ctx.remote.head = (await this.s3Provider.headObject(ctx.path)) ?? undefined;
+			ctx.remote.head = (await this.s3Provider.headObject(key)) ?? undefined;
 		}
 
 		if (ctx.remote.head?.fingerprint) {
@@ -270,8 +396,11 @@ export class SyncPlanner {
 			return;
 		}
 
-		const downloaded = await this.s3Provider.downloadFileWithMetadata(ctx.path);
+		// Object has no fingerprint metadata: download once and keep the bytes
+		// so the executor doesn't download the same object a second time.
+		const downloaded = await this.s3Provider.downloadFileWithMetadata(key);
 		if (!downloaded) return;
+		ctx.remote.downloaded = downloaded;
 		ctx.remoteFingerprint = await fingerprint(downloaded.content);
 	}
 
@@ -279,12 +408,13 @@ export class SyncPlanner {
 		const order: Record<string, number> = {
 			'adopt': 0,
 			'forget': 1,
-			'delete-local': 2,
-			'delete-remote': 3,
-			'download': 4,
-			'upload': 5,
-			'conflict': 6,
-			'skip': 7,
+			'rename-remote': 2,
+			'delete-local': 3,
+			'delete-remote': 4,
+			'download': 5,
+			'upload': 6,
+			'conflict': 7,
+			'skip': 8,
 		};
 
 		return plan.sort((a, b) => {
@@ -320,15 +450,12 @@ export class SyncPlanner {
 			|| item.action === 'upload'
 			|| item.action === 'download'
 			|| item.action === 'delete-local'
+			|| item.action === 'rename-remote'
 			|| item.action === 'conflict';
 	}
 
 	private shouldExclude(path: string): boolean {
-		// Checked before the allowlist so no glob can opt these back in. The
-		// config dir is on that list, which covers this plugin's own data.json.
 		if (isNeverSyncable(path, this.vault.configDir)) return true;
-		// Dot-prefixed paths are invisible to Obsidian's index, so they sync
-		// only when explicitly allowlisted. Everything else hidden stays local.
 		if (isHiddenPath(path) && !matchesAnyGlob(path, this.settings.includeHiddenPaths)) {
 			return true;
 		}

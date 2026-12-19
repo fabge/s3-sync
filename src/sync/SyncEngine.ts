@@ -2,6 +2,7 @@
 
 import {
 	cloneSettings,
+	ConflictRecord,
 	S3SyncSettings,
 	SyncPlanItem,
 	SyncProgressCallback,
@@ -9,6 +10,7 @@ import {
 	VaultLike,
 } from '../types';
 import { isVaultFile } from '../vault/entries';
+import { normalizePrefix } from '../utils/paths';
 import { S3Provider } from '../storage/S3Provider';
 import { SyncJournal } from './SyncJournal';
 import { SyncPlanner } from './SyncPlanner';
@@ -96,7 +98,12 @@ export class SyncEngine {
 			);
 			const result = await executor.execute(plan, onProgress);
 
-			if (result.errors.length === 0) {
+			const completedAnyWork =
+				result.errors.length === 0
+				|| result.filesUploaded > 0
+				|| result.filesDownloaded > 0
+				|| result.filesDeleted > 0;
+			if (completedAnyWork) {
 				await this.journal.setMetadata(LAST_SUCCESSFUL_SYNC_KEY, Date.now());
 			}
 
@@ -123,7 +130,6 @@ export class SyncEngine {
 			throw new Error('Cannot reset the sync journal while a sync is in progress.');
 		}
 
-		// Hold the busy flag so a scheduled sync cannot start mid-reset.
 		this.isSyncing = true;
 		try {
 			const fingerprint = this.destinationFingerprint();
@@ -131,6 +137,22 @@ export class SyncEngine {
 				'resetting sync journal for the current destination',
 				() => this.journal.resetForDestination(fingerprint),
 			);
+		} finally {
+			this.isSyncing = false;
+		}
+	}
+
+	async resolveConflict(path: string, choice: 'remote' | 'local'): Promise<boolean> {
+		if (this.isSyncing) {
+			throw new Error('Cannot resolve conflicts while a sync is in progress.');
+		}
+
+		this.isSyncing = true;
+		try {
+			const conflict = await this.journal.getConflict(path);
+			if (!conflict) return false;
+			await this.applyConflictResolution(conflict, choice);
+			return true;
 		} finally {
 			this.isSyncing = false;
 		}
@@ -144,43 +166,83 @@ export class SyncEngine {
 		this.isSyncing = true;
 		try {
 			const conflicts = await this.journal.getAllConflicts();
-			let resolved = 0;
-
 			for (const conflict of conflicts) {
-				const winnerPath = choice === 'remote' ? conflict.remoteArtifactPath : conflict.localArtifactPath;
-				const loserPath = choice === 'remote' ? conflict.localArtifactPath : conflict.remoteArtifactPath;
-
-				if (loserPath) {
-					const loser = await this.vault.getAbstractFileByPath(loserPath);
-					if (isVaultFile(loser)) {
-						await this.vault.trashFile(loser);
-					}
-				}
-
-				if (winnerPath) {
-					const winner = await this.vault.getAbstractFileByPath(winnerPath);
-					if (isVaultFile(winner)) {
-						const existing = await this.vault.getAbstractFileByPath(conflict.path);
-						if (isVaultFile(existing)) {
-							await this.vault.trashFile(existing);
-						}
-						await this.vault.rename(winner, conflict.path);
-					}
-				}
-
-				// For 'remote', clearing the conflict record lets the next sync adopt
-				// the already-identical file instead of needlessly re-uploading it.
-				if (choice === 'remote') {
-					await this.journal.deleteConflict(conflict.path);
-				}
-
-				resolved++;
+				await this.applyConflictResolution(conflict, choice);
 			}
-
-			return resolved;
+			return conflicts.length;
 		} finally {
 			this.isSyncing = false;
 		}
+	}
+
+	/**
+	 * Handle all 6 (mode x choice) combinations explicitly:
+	 *
+	 * - `both` + `local`: trash REMOTE_ copy, keep local file, set baseline to current remote ETag
+	 *   with empty fingerprint so next sync sees LΔ + R= and uploads conditionally.
+	 * - `both` + `remote`: trash local file, rename REMOTE_ -> path, clear conflict so next sync adopts.
+	 * - `local-only` + `local`: clear conflict & baseline so next sync sees L+ + R0 and uploads.
+	 * - `local-only` + `remote`: trash local file, clear conflict & baseline (accepts remote delete).
+	 * - `remote-only` + `local`: trash REMOTE_ copy, set baseline to current remote ETag/fingerprint
+	 *   so next sync sees L0 + R= and conditionally deletes remote (re-conflicts if remote edited again!).
+	 * - `remote-only` + `remote`: rename REMOTE_ -> path, clear conflict so next sync adopts.
+	 */
+	private async applyConflictResolution(
+		conflict: ConflictRecord,
+		choice: 'remote' | 'local',
+	): Promise<void> {
+		const remoteArtifact = conflict.remoteArtifactPath
+			? await this.vault.getAbstractFileByPath(conflict.remoteArtifactPath)
+			: null;
+		const localFile = await this.vault.getAbstractFileByPath(conflict.path);
+
+		if (choice === 'local') {
+			if (isVaultFile(remoteArtifact)) {
+				await this.vault.trashFile(remoteArtifact);
+			}
+
+			if (conflict.mode === 'both') {
+				await this.journal.setStateRecord({
+					path: conflict.path,
+					contentFingerprint: '',
+					localMtime: 0,
+					localSize: -1,
+					remoteEtag: conflict.remoteEtag,
+				});
+			} else if (conflict.mode === 'local-only') {
+				await this.journal.deleteStateRecord(conflict.path);
+			} else if (conflict.mode === 'remote-only') {
+				await this.journal.setStateRecord({
+					path: conflict.path,
+					contentFingerprint: conflict.remoteFingerprint ?? '',
+					localMtime: 0,
+					localSize: -1,
+					remoteEtag: conflict.remoteEtag,
+				});
+			}
+
+			await this.journal.deleteConflict(conflict.path);
+			return;
+		}
+
+		// choice === 'remote'
+		if (conflict.mode === 'local-only') {
+			if (isVaultFile(localFile)) {
+				await this.vault.trashFile(localFile);
+			}
+			await this.journal.deleteStateRecord(conflict.path);
+			await this.journal.deleteConflict(conflict.path);
+			return;
+		}
+
+		// `both` or `remote-only` keeping remote
+		if (isVaultFile(remoteArtifact)) {
+			if (isVaultFile(localFile)) {
+				await this.vault.trashFile(localFile);
+			}
+			await this.vault.rename(remoteArtifact, conflict.path);
+		}
+		await this.journal.deleteConflict(conflict.path);
 	}
 
 	private checkProtectModifyThreshold(
@@ -200,7 +262,6 @@ export class SyncEngine {
 		return `Aborting sync: ${changedSyncedFileCount} of ${syncedFileCount} synced files would change (${changedPercentage.toFixed(1)}%), exceeding the ${threshold}% protection threshold.`;
 	}
 
-	/** Stale-journal / wrong-bucket protection. First successful listing records the destination. */
 	private async getStoredDestinationFingerprint(): Promise<string | number | boolean | undefined> {
 		return await withJournalContext(
 			'reading stored destination fingerprint',
@@ -217,7 +278,7 @@ export class SyncEngine {
 		}
 
 		return this.buildBlockedResult(
-			'Destination changed since this journal was created. Review the bucket and region, then use "Reset sync journal" in Advanced settings before syncing this destination.',
+			'Destination changed since this journal was created. Review the bucket, region, and prefix, then use "Reset sync journal" in Advanced settings before syncing this destination.',
 		);
 	}
 
@@ -256,6 +317,10 @@ export class SyncEngine {
 	}
 
 	private destinationFingerprint(): string {
-		return JSON.stringify({ bucket: this.settings.bucket, region: this.settings.region });
+		return JSON.stringify({
+			bucket: this.settings.bucket,
+			region: this.settings.region,
+			prefix: normalizePrefix(this.settings.prefix),
+		});
 	}
 }

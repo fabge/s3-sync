@@ -6,19 +6,16 @@ export interface FakeVault extends VaultLike {
 	hiddenWrites: string[];
 	/** Paths trashed through the hidden route. */
 	hiddenTrashed: string[];
+	/** Private plugin files stored under `.obsidian/plugins/s3-sync/`. */
+	pluginFiles: Map<string, string>;
 	addHidden(path: string, mtime?: number, size?: number): VaultFile;
 }
 
-/**
- * Mirrors the routing rule in ObsidianVault: hidden paths are served from a
- * separate store, exactly as the real adapter serves them from outside the
- * vault index. Without this split a "hidden path" test proves nothing, since
- * the visible mock answers every lookup regardless of path shape.
- */
 export function createFakeVault(index: Map<string, VaultEntry>): FakeVault {
 	const hidden = new Map<string, VaultFile>();
 	const hiddenWrites: string[] = [];
 	const hiddenTrashed: string[] = [];
+	const pluginFiles = new Map<string, string>();
 
 	const lookup = (path: string): VaultEntry | null =>
 		(isHiddenPath(path) ? hidden.get(path) : index.get(path)) ?? null;
@@ -26,6 +23,7 @@ export function createFakeVault(index: Map<string, VaultEntry>): FakeVault {
 	return {
 		hiddenWrites,
 		hiddenTrashed,
+		pluginFiles,
 		configDir: '.obsidian',
 		addHidden(path, mtime = 100, size = 10) {
 			const file: VaultFile = { path, stat: { mtime, size } };
@@ -57,6 +55,11 @@ export function createFakeVault(index: Map<string, VaultEntry>): FakeVault {
 				hiddenTrashed.push(file.path);
 				hidden.delete(file.path);
 			}
+			return Promise.resolve();
+		},
+		readPluginFile: (relativePath) => Promise.resolve(pluginFiles.get(relativePath) ?? null),
+		writePluginFile: (relativePath, content) => {
+			pluginFiles.set(relativePath, content);
 			return Promise.resolve();
 		},
 	};
