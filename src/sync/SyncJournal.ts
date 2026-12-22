@@ -8,7 +8,7 @@ import { ConflictRecord, SyncStateRecord, VaultLike } from '../types';
 
 export type SyncJournalMetadataValue = string | number | boolean;
 
-const DESTINATION_FINGERPRINT_KEY = 'destinationFingerprint';
+export const DESTINATION_FINGERPRINT_KEY = 'destinationFingerprint';
 const JOURNAL_FILENAME = 'journal.json';
 const JOURNAL_TMP_FILENAME = `${JOURNAL_FILENAME}.tmp`;
 const JOURNAL_VERSION = 1;
@@ -151,12 +151,6 @@ export class SyncJournal {
 		if (!(path in this.data.records)) return;
 		delete this.data.records[path];
 		await this.markDirty();
-	}
-
-	async getStateRecord(path: string): Promise<SyncStateRecord | undefined> {
-		this.ensureReady();
-		const record = this.data.records[path];
-		return record ? { ...record } : undefined;
 	}
 
 	async getAllStateRecords(): Promise<SyncStateRecord[]> {

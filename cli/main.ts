@@ -3,11 +3,11 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { DEFAULT_SETTINGS, S3SyncSettings } from '../src/types';
+import { S3SyncSettings } from '../src/types';
 import { S3Provider } from '../src/storage/S3Provider';
 import { SyncJournal } from '../src/sync/SyncJournal';
 import { SyncEngine } from '../src/sync/SyncEngine';
-import { validateHiddenPatterns } from '../src/vault/hiddenPaths';
+import { parsePersistedSettings } from '../src/persistedSettings';
 import { createNodeVault } from './NodeVault';
 import { fetchRequest } from './fetchRequest';
 
@@ -29,6 +29,7 @@ Options:
   --vault <dir>              Path to the vault directory (default: current directory)
   --init                     Allow initializing a directory that has no .obsidian folder yet
   --path <file>              Single conflict path for \`resolve\`
+  --force                    Let \`sync\` exceed the changed-files threshold
   --json                     Print JSON output
   -h, --help                 Show this help
 
@@ -50,33 +51,25 @@ async function loadSettings(vaultRoot: string, configDir: string): Promise<S3Syn
 	}
 
 	const env = process.env;
-	const merged: S3SyncSettings = {
-		...DEFAULT_SETTINGS,
-		...persisted,
-		region: env.S3_SYNC_REGION ?? persisted.region ?? DEFAULT_SETTINGS.region,
-		bucket: env.S3_SYNC_BUCKET ?? persisted.bucket ?? DEFAULT_SETTINGS.bucket,
-		prefix: env.S3_SYNC_PREFIX ?? persisted.prefix ?? DEFAULT_SETTINGS.prefix,
-		accessKeyId: env.S3_SYNC_ACCESS_KEY_ID ?? persisted.accessKeyId ?? '',
-		secretAccessKey: env.S3_SYNC_SECRET_ACCESS_KEY ?? persisted.secretAccessKey ?? '',
-		excludePatterns: Array.isArray(persisted.excludePatterns)
-			? persisted.excludePatterns.filter((p): p is string => typeof p === 'string')
-			: [],
-		includeHiddenPaths: Array.isArray(persisted.includeHiddenPaths)
-			? validateHiddenPatterns(
-				persisted.includeHiddenPaths.filter((p): p is string => typeof p === 'string'),
-				configDir,
-			).accepted
-			: [],
+	const { settings, warnings } = parsePersistedSettings(persisted, configDir);
+	for (const warning of warnings) console.error(`Warning: ${warning}`);
+	return {
+		...settings,
+		region: env.S3_SYNC_REGION ?? settings.region,
+		bucket: env.S3_SYNC_BUCKET ?? settings.bucket,
+		prefix: env.S3_SYNC_PREFIX ?? settings.prefix,
+		accessKeyId: env.S3_SYNC_ACCESS_KEY_ID ?? settings.accessKeyId,
+		secretAccessKey: env.S3_SYNC_SECRET_ACCESS_KEY ?? settings.secretAccessKey,
 	};
-	return merged;
 }
 
 function isProcessAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
 		return true;
-	} catch {
-		return false;
+	} catch (error) {
+		// EPERM: the process exists but belongs to another user.
+		return (error as NodeJS.ErrnoException).code === 'EPERM';
 	}
 }
 
@@ -111,6 +104,7 @@ function parseCliArgs(argv: string[]): {
 	positionals: string[];
 	vault: string;
 	init: boolean;
+	force: boolean;
 	conflictPath?: string;
 	json: boolean;
 	help: boolean;
@@ -118,6 +112,7 @@ function parseCliArgs(argv: string[]): {
 	const positionals: string[] = [];
 	let vault = '.';
 	let init = false;
+	let force = false;
 	let conflictPath: string | undefined;
 	let json = false;
 	let help = false;
@@ -130,6 +125,8 @@ function parseCliArgs(argv: string[]): {
 			json = true;
 		} else if (arg === '--init') {
 			init = true;
+		} else if (arg === '--force') {
+			force = true;
 		} else if (arg === '--vault' && argv[i + 1] !== undefined) {
 			vault = argv[++i]!;
 		} else if (arg === '--path' && argv[i + 1] !== undefined) {
@@ -141,7 +138,7 @@ function parseCliArgs(argv: string[]): {
 		}
 	}
 
-	return { positionals, vault, init, conflictPath, json, help };
+	return { positionals, vault, init, force, conflictPath, json, help };
 }
 
 async function ensureVaultDirectory(vaultRoot: string, configDir: string, init: boolean): Promise<void> {
@@ -181,9 +178,12 @@ async function main(): Promise<void> {
 	const vault = createNodeVault(vaultRoot, configDir);
 	const s3Provider = new S3Provider(settings, { requestFn: fetchRequest });
 	const journal = new SyncJournal(vault);
-	await journal.initialize();
 	const engine = new SyncEngine(vault, s3Provider, journal, settings);
 	const lockPath = path.join(vaultRoot, configDir, 'plugins', 's3-sync', 'sync.lock');
+	const withVaultLock = <T>(fn: () => Promise<T>): Promise<T> => withLock(lockPath, async () => {
+		await journal.initialize();
+		return await fn();
+	});
 
 	switch (command) {
 		case 'test': {
@@ -193,6 +193,7 @@ async function main(): Promise<void> {
 		}
 
 		case 'conflicts': {
+			await journal.initialize();
 			const conflicts = await journal.getAllConflicts();
 			if (args.json) {
 				console.log(JSON.stringify(conflicts, null, 2));
@@ -208,7 +209,7 @@ async function main(): Promise<void> {
 		}
 
 		case 'reset': {
-			await withLock(lockPath, () => engine.resetJournalForCurrentDestination());
+			await withVaultLock(() => engine.resetJournalForCurrentDestination());
 			const message = 'Sync journal reset for the current destination.';
 			console.log(args.json ? JSON.stringify({ ok: true, message }) : message);
 			return;
@@ -220,7 +221,7 @@ async function main(): Promise<void> {
 				console.error('Expected `resolve local` or `resolve remote`.');
 				process.exit(1);
 			}
-			const count = await withLock(lockPath, async () => {
+			const count = await withVaultLock(async () => {
 				if (args.conflictPath) {
 					return (await engine.resolveConflict(args.conflictPath, choice)) ? 1 : 0;
 				}
@@ -232,9 +233,9 @@ async function main(): Promise<void> {
 		}
 
 		case 'sync': {
-			const result = await withLock(lockPath, async () => {
+			const result = await withVaultLock(async () => {
 				await vault.scan();
-				return await engine.sync();
+				return await engine.sync(undefined, { ignoreChangeLimit: args.force });
 			});
 			if (args.json) {
 				console.log(JSON.stringify(result, null, 2));

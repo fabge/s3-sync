@@ -188,7 +188,7 @@ describe('SyncScheduler', () => {
 			await scheduler.triggerSync('manual');
 
 			expect(events).toEqual(['start:manual', 'sync', 'complete:2:manual']);
-			expect(syncEngineMocks.sync).toHaveBeenCalledWith(progressCallback);
+			expect(syncEngineMocks.sync).toHaveBeenCalledWith(progressCallback, undefined);
 		});
 
 		it('returns the SyncResult on success and null when the sync is skipped', async () => {
@@ -235,6 +235,20 @@ describe('SyncScheduler', () => {
 			jest.advanceTimersByTime(1);
 			expect(triggerSyncSpy).toHaveBeenCalledTimes(1);
 			expect(triggerSyncSpy).toHaveBeenCalledWith('auto');
+		});
+
+		it('syncs an edit made during a running sync once that sync has finished', () => {
+			const { scheduler, syncEngineMocks } = createSchedulerContext();
+			syncEngineMocks.isInProgress.mockReturnValue(true);
+
+			scheduler.start();
+			scheduler.notifyLocalChange();
+			jest.advanceTimersByTime(10_000);
+			expect(syncEngineMocks.sync).not.toHaveBeenCalled();
+
+			syncEngineMocks.isInProgress.mockReturnValue(false);
+			jest.advanceTimersByTime(10_000);
+			expect(syncEngineMocks.sync).toHaveBeenCalledTimes(1);
 		});
 
 		it('triggers auto-sync on foreground resume and respects cooldown', async () => {

@@ -1,6 +1,10 @@
 /** The hidden-path allowlist and the paths it may never reach. */
 
-import { pathSegments } from '../utils/paths';
+import { S3SyncSettings } from '../types';
+import { isHiddenPath, matchesAnyGlob, pathSegments } from '../utils/paths';
+
+/** Config trees are shallow; this only exists to stop a symlink cycle. */
+export const MAX_HIDDEN_DEPTH = 16;
 
 /**
  * Refused at any depth, whatever the allowlist says. A synced `.git` directory
@@ -26,6 +30,17 @@ export function isNeverSyncable(path: string, configDir: string): boolean {
 	// than leaving its data.json exposed as an ordinary file.
 	const config = pathSegments(configDir).filter(Boolean).map((segment) => segment.toLowerCase());
 	return config.length > 0 && config.every((segment, index) => segments[index] === segment);
+}
+
+/** Whether a canonical path takes part in sync under the given settings. */
+export function isInSyncScope(
+	path: string,
+	configDir: string,
+	settings: Pick<S3SyncSettings, 'includeHiddenPaths' | 'excludePatterns'>,
+): boolean {
+	if (isNeverSyncable(path, configDir)) return false;
+	if (isHiddenPath(path) && !matchesAnyGlob(path, settings.includeHiddenPaths)) return false;
+	return !matchesAnyGlob(path, settings.excludePatterns);
 }
 
 /**

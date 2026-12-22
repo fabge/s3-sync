@@ -4,6 +4,7 @@ import {
 	cloneSettings,
 	ConflictRecord,
 	S3SyncSettings,
+	SyncOptions,
 	SyncPlanItem,
 	SyncProgressCallback,
 	SyncResult,
@@ -12,12 +13,13 @@ import {
 import { isVaultFile } from '../vault/entries';
 import { normalizePrefix } from '../utils/paths';
 import { S3Provider } from '../storage/S3Provider';
-import { SyncJournal } from './SyncJournal';
+import { DESTINATION_FINGERPRINT_KEY, SyncJournal } from './SyncJournal';
 import { SyncPlanner } from './SyncPlanner';
 import { SyncExecutor } from './SyncExecutor';
 
-const DESTINATION_FINGERPRINT_KEY = 'destinationFingerprint';
 const LAST_SUCCESSFUL_SYNC_KEY = 'lastSuccessfulSyncAt';
+/** Below this many changes a percentage says little: two edits in a three-note vault are 67%. */
+const MIN_CHANGES_FOR_LIMIT = 5;
 
 async function withJournalContext<T>(phase: string, operation: () => Promise<T>): Promise<T> {
 	try {
@@ -52,7 +54,7 @@ export class SyncEngine {
 		return this.isSyncing;
 	}
 
-	async sync(onProgress?: SyncProgressCallback): Promise<SyncResult> {
+	async sync(onProgress?: SyncProgressCallback, options: SyncOptions = {}): Promise<SyncResult> {
 		if (this.isSyncing) {
 			throw new Error('Sync already in progress');
 		}
@@ -86,9 +88,11 @@ export class SyncEngine {
 			if (destructivePlanError) {
 				return this.buildBlockedResult(destructivePlanError, 'delete-local');
 			}
-			const protectError = this.checkProtectModifyThreshold(syncedFileCount, changedSyncedFileCount);
+			const protectError = options.ignoreChangeLimit
+				? null
+				: this.checkProtectModifyThreshold(syncedFileCount, changedSyncedFileCount);
 			if (protectError) {
-				return this.buildBlockedResult(protectError);
+				return { ...this.buildBlockedResult(protectError), exceededChangeLimit: true };
 			}
 
 			const executor = new SyncExecutor(
@@ -250,7 +254,7 @@ export class SyncEngine {
 		changedSyncedFileCount: number,
 	): string | null {
 		const threshold = this.settings.protectModifyPercentage;
-		if (threshold >= 100 || syncedFileCount <= 0) {
+		if (threshold >= 100 || changedSyncedFileCount < MIN_CHANGES_FOR_LIMIT) {
 			return null;
 		}
 
@@ -259,7 +263,7 @@ export class SyncEngine {
 			return null;
 		}
 
-		return `Aborting sync: ${changedSyncedFileCount} of ${syncedFileCount} synced files would change (${changedPercentage.toFixed(1)}%), exceeding the ${threshold}% protection threshold.`;
+		return `Sync paused: ${changedSyncedFileCount} of ${syncedFileCount} synced files would change (${changedPercentage.toFixed(1)}%), exceeding the ${threshold}% protection threshold.`;
 	}
 
 	private async getStoredDestinationFingerprint(): Promise<string | number | boolean | undefined> {

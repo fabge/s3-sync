@@ -91,6 +91,7 @@ interface MockS3Provider {
 	uploadFile: jest.Mock<Promise<string>, [string, Uint8Array, Record<string, unknown>]>;
 	copyObject: jest.Mock<Promise<string>, [string, string, Record<string, unknown>?]>;
 	downloadFileWithMetadata: jest.Mock<Promise<S3DownloadResult | null>, [string]>;
+	testConnection: jest.Mock<Promise<string>, []>;
 	deleteFile: jest.Mock<Promise<void>, [string, string?]>;
 }
 
@@ -259,6 +260,7 @@ function createExecutorContext(): ExecutorContext {
 		copyObject: jest.fn(),
 		downloadFileWithMetadata: jest.fn(),
 		deleteFile: jest.fn(),
+		testConnection: jest.fn().mockResolvedValue('ok'),
 	};
 
 	const journal: MockJournal = {
@@ -446,42 +448,47 @@ describe('SyncExecutor', () => {
 			await execution;
 		});
 
-		it('stops scheduling new items after three errors but lets in-flight work finish', async () => {
-			const { executor, internals } = createExecutorContext();
-			const deferreds: Deferred<void>[] = [];
-
-			jest.spyOn(internals, 'executeItem').mockImplementation(async () => {
-				const deferred = createDeferred<void>();
-				deferreds.push(deferred);
-				await deferred.promise;
+		it('keeps going past failing files while S3 is reachable', async () => {
+			const { executor, internals, s3Provider } = createExecutorContext();
+			jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			jest.spyOn(internals, 'executeItem').mockImplementation(async (item) => {
+				if (item.path.startsWith('bad')) throw new Error('broken file');
 			});
+			const bad = Array.from({ length: 6 }, (_, i) => createPlanItem('download', { path: `bad-${i}.md` }));
+			const good = Array.from({ length: 10 }, (_, i) => createPlanItem('upload', { path: `good-${i}.md` }));
 
-			const plan = Array.from({ length: 8 }, (_, index) => createPlanItem('skip', { path: `file-${index}.md` }));
-			const execution = executor.execute(plan);
+			const result = await executor.execute([...bad, ...good]);
 
-			await flushPromises();
-			expect(internals.executeItem).toHaveBeenCalledTimes(4);
+			expect(internals.executeItem).toHaveBeenCalledTimes(16);
+			expect(result.errors).toHaveLength(6);
+			expect(s3Provider.testConnection).toHaveBeenCalled();
+		});
 
-			deferreds[0]?.reject(new Error('fail-1'));
-			await flushPromises();
-			expect(internals.executeItem).toHaveBeenCalledTimes(5);
+		it('stops and reports the unattempted changes when S3 is unreachable', async () => {
+			const { executor, internals, s3Provider } = createExecutorContext();
+			jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			s3Provider.testConnection.mockRejectedValue(new Error('offline'));
+			jest.spyOn(internals, 'executeItem').mockRejectedValue(new Error('network down'));
 
-			deferreds[1]?.reject(new Error('fail-2'));
-			await flushPromises();
-			expect(internals.executeItem).toHaveBeenCalledTimes(6);
+			const result = await executor.execute(
+				Array.from({ length: 40 }, (_, i) => createPlanItem('upload', { path: `file-${i}.md` })),
+			);
 
-			deferreds[2]?.reject(new Error('fail-3'));
-			await flushPromises();
-			expect(internals.executeItem).toHaveBeenCalledTimes(6);
+			const attempted = jest.mocked(internals.executeItem).mock.calls.length;
+			expect(attempted).toBeLessThan(10);
+			expect(result.errors[result.errors.length - 1]?.message).toContain(`${40 - attempted} change(s) were not attempted`);
+		});
 
-			for (const deferred of deferreds.slice(3)) {
-				deferred.resolve(undefined);
-			}
+		it('gives up after a long run of failures even when S3 is reachable', async () => {
+			const { executor, internals } = createExecutorContext();
+			jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			jest.spyOn(internals, 'executeItem').mockRejectedValue(new Error('disk full'));
 
-			const result = await execution;
+			await executor.execute(
+				Array.from({ length: 200 }, (_, i) => createPlanItem('download', { path: `file-${i}.md` })),
+			);
 
-			expect(result.errors).toHaveLength(3);
-			expect(result.errors.map((error) => error.message)).toEqual(['fail-1', 'fail-2', 'fail-3']);
+			expect(jest.mocked(internals.executeItem).mock.calls.length).toBeLessThan(60);
 		});
 
 		it('captures item failures as SyncError objects and marks success only when there are no errors', async () => {
@@ -836,6 +843,7 @@ describe('SyncExecutor', () => {
 				copyObject: jest.fn(),
 				downloadFileWithMetadata: jest.fn(),
 				deleteFile: jest.fn(),
+				testConnection: jest.fn(),
 			};
 			const journal: MockJournal = {
 				setStateRecord: jest.fn().mockResolvedValue(undefined),
@@ -1000,6 +1008,7 @@ describe('SyncExecutor', () => {
 
 			await internals.executeConflict(createPlanItem('conflict', {
 				conflictMode: 'both',
+				conflictArtifactPath: 'notes/REMOTE_test.md',
 				expectedLocalMtime: 200,
 				expectedLocalSize: 10,
 			}));
@@ -1018,6 +1027,20 @@ describe('SyncExecutor', () => {
 			);
 		});
 
+		it('refuses to overwrite a file that appeared at the REMOTE_ path since planning', async () => {
+			const { internals, addFile, app, journal } = createExecutorContext();
+			addFile('notes/test.md', 'local body');
+			addFile('notes/REMOTE_test.md', 'someone else');
+
+			await expect(internals.executeConflict(createPlanItem('conflict', {
+				conflictMode: 'both',
+				conflictArtifactPath: 'notes/REMOTE_test.md',
+			}))).rejects.toThrow('appeared since planning');
+
+			expect(app.vault.modifyBinary).not.toHaveBeenCalled();
+			expect(journal.setConflict).not.toHaveBeenCalled();
+		});
+
 		it('does not record conflict when the remote download fails', async () => {
 			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
 			addFile('notes/test.md', 'local body');
@@ -1025,6 +1048,7 @@ describe('SyncExecutor', () => {
 
 			await expect(internals.executeConflict(createPlanItem('conflict', {
 				conflictMode: 'both',
+				conflictArtifactPath: 'notes/REMOTE_test.md',
 			}))).rejects.toThrow('network down');
 
 			expect(app.vault.rename).not.toHaveBeenCalled();
@@ -1082,6 +1106,7 @@ describe('SyncExecutor', () => {
 			await internals.executeConflict(createPlanItem('conflict', {
 				path: 'images/test.png',
 				conflictMode: 'remote-only',
+				conflictArtifactPath: 'images/REMOTE_test.png',
 			}));
 
 			expect(app.vault.rename).not.toHaveBeenCalled();

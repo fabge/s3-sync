@@ -1,35 +1,27 @@
 import { Notice, Platform, Plugin, requestUrl, TAbstractFile } from 'obsidian';
 import {
-	cloneSettings,
 	ConflictRecord,
-	DEFAULT_SETTINGS,
 	S3SyncSettings,
+	SyncOptions,
 	SyncProgress,
 	SyncResult,
 } from './types';
+import { parsePersistedSettings } from './persistedSettings';
 import { S3SyncSettingTab } from './settings';
 import { StatusBar } from './statusbar';
 import { S3Provider } from './storage/S3Provider';
 import { SyncJournal } from './sync/SyncJournal';
 import { createObsidianVault } from './vault/ObsidianVault';
-import { isNeverSyncable, validateHiddenPatterns } from './vault/hiddenPaths';
+import { isInSyncScope } from './vault/hiddenPaths';
 import { SyncEngine } from './sync/SyncEngine';
 import { SyncScheduler, SyncTriggerSource } from './sync/SyncScheduler';
+import { ConfirmSyncModal } from './sync/ConfirmSyncModal';
 import { ConflictResolutionChoice, SyncConflictModal } from './sync/SyncConflictModal';
-import { isHiddenPath, matchesAnyGlob, normalizePath } from './utils/paths';
+import { normalizePath } from './utils/paths';
 
 interface ObsidianSettingsApi {
 	open: () => void;
 	openTabById: (id: string) => void;
-}
-
-/** data.json is user-editable, so a persisted glob list may be any shape. */
-function toPatternList(value: unknown): { patterns: string[]; discarded: number } {
-	if (!Array.isArray(value)) {
-		return { patterns: [], discarded: value === undefined ? 0 : 1 };
-	}
-	const patterns = value.filter((entry): entry is string => typeof entry === 'string');
-	return { patterns, discarded: value.length - patterns.length };
 }
 
 function formatProgressMessage(progress: SyncProgress): string {
@@ -197,7 +189,6 @@ export default class S3SyncPlugin extends Plugin {
 
 		this.syncJournal?.close();
 		this.syncJournal = null;
-		this.s3Provider?.destroy();
 		this.s3Provider = null;
 		this.statusBar?.destroy();
 		this.statusBar = null;
@@ -207,7 +198,6 @@ export default class S3SyncPlugin extends Plugin {
 
 	private registerAutoSyncTriggers(): void {
 		const onVaultEvent = (file: TAbstractFile): void => {
-			if (this.syncEngine?.isInProgress()) return;
 			if (!this.isPathInSyncScope(file.path)) return;
 			this.syncScheduler?.notifyLocalChange();
 		};
@@ -216,7 +206,6 @@ export default class S3SyncPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on('modify', onVaultEvent));
 		this.registerEvent(this.app.vault.on('delete', onVaultEvent));
 		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
-			if (this.syncEngine?.isInProgress()) return;
 			if (this.isPathInSyncScope(file.path) || this.isPathInSyncScope(oldPath)) {
 				this.syncScheduler?.notifyLocalChange();
 			}
@@ -233,40 +222,16 @@ export default class S3SyncPlugin extends Plugin {
 	}
 
 	private isPathInSyncScope(path: string): boolean {
-		const canonical = normalizePath(path);
-		if (isNeverSyncable(canonical, this.app.vault.configDir)) return false;
-		if (isHiddenPath(canonical) && !matchesAnyGlob(canonical, this.settings.includeHiddenPaths)) {
-			return false;
-		}
-		return !matchesAnyGlob(canonical, this.settings.excludePatterns);
+		return isInSyncScope(normalizePath(path), this.app.vault.configDir, this.settings);
 	}
 
 	async loadSettings(): Promise<void> {
-		const data = ((await this.loadData()) as Partial<S3SyncSettings> | null) ?? {};
+		const data = (await this.loadData()) as Partial<S3SyncSettings> | null;
+		const { settings, warnings } = parsePersistedSettings(data, this.app.vault.configDir);
+		this.settings = settings;
 
-		const merged = { ...DEFAULT_SETTINGS, ...data };
-		const hidden = toPatternList(merged.includeHiddenPaths);
-		const excludes = toPatternList(merged.excludePatterns);
-		merged.includeHiddenPaths = hidden.patterns;
-		merged.excludePatterns = excludes.patterns;
-		if (typeof merged.prefix !== 'string') merged.prefix = '';
-		this.settings = cloneSettings(merged);
-
-		const { accepted, rejected } = validateHiddenPatterns(
-			this.settings.includeHiddenPaths,
-			this.app.vault.configDir,
-		);
-		this.settings.includeHiddenPaths = accepted;
-
-		const dropped = hidden.discarded + excludes.discarded;
-		for (const failure of rejected) {
-			console.warn(`[S3 Sync] Dropped hidden path "${failure.pattern}": ${failure.reason}`);
-		}
-		if (dropped > 0) {
-			console.warn(`[S3 Sync] Dropped ${dropped} non-string pattern(s) from data.json.`);
-		}
-
-		if (rejected.length > 0 || dropped > 0) {
+		if (warnings.length > 0) {
+			for (const warning of warnings) console.warn(`[S3 Sync] ${warning}`);
 			await this.saveData(this.settings);
 		}
 	}
@@ -333,10 +298,17 @@ export default class S3SyncPlugin extends Plugin {
 		this.startSyncServices();
 	}
 
-	private async triggerSyncWithNotices(source: SyncTriggerSource): Promise<void> {
-		const result = await this.syncScheduler?.triggerSync(source);
+	private async triggerSyncWithNotices(source: SyncTriggerSource, options?: SyncOptions): Promise<void> {
+		const result = await this.syncScheduler?.triggerSync(source, options);
 		if (!result) {
 			new Notice('Sync did not run.');
+			return;
+		}
+
+		if (result.exceededChangeLimit) {
+			new ConfirmSyncModal(this.app, result.errors[0]?.message ?? '', () => {
+				void this.triggerSyncWithNotices(source, { ignoreChangeLimit: true });
+			}).open();
 			return;
 		}
 
@@ -349,6 +321,7 @@ export default class S3SyncPlugin extends Plugin {
 		let timeout = 8_000;
 		if (nonRecoverable) {
 			message = `S3 Sync: ${nonRecoverable.message}`;
+			if (result.exceededChangeLimit) message += ' Run "Sync now" to review.';
 			timeout = 15_000;
 		} else if (result.errors[0]) {
 			message = `S3 Sync error: ${result.errors[0].message}`;

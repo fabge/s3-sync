@@ -262,7 +262,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 		new Setting(containerEl)
 			.setName('Abort if changed files exceed threshold')
 			.setDesc(
-				'Aborts sync when the share of already-synced files that would change exceeds this percentage. The first sync to a destination is exempt. Use 100 to disable the protection.',
+				'Pauses sync when at least 5 already-synced files, and more than this percentage of them, would change. The first sync to a destination is exempt. Use 100 to disable the protection.',
 			)
 			.addText((text) => {
 				text.setPlaceholder('50');

@@ -344,10 +344,6 @@ export class S3Provider {
 		await this.send('DELETE', this.fullKey(key), { headers });
 	}
 
-	destroy(): void {
-		// Stateless over requestUrl; kept for plugin lifecycle symmetry.
-	}
-
 	private toS3HeadResult(rawHeaders?: Record<string, string>): S3HeadResult {
 		const headers = lowerCaseHeaders(rawHeaders);
 		return {

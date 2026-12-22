@@ -67,6 +67,20 @@ describe('SyncDecisionTable', () => {
 			})), 'upload');
 		});
 
+		it('re-conflicts when REMOTE_ artifact was deleted but the remote changed since', () => {
+			const item = decide(input({
+				conflictMode: 'both',
+				hasConflictArtifacts: false,
+				remoteChangedSinceConflict: true,
+				local: 'LΔ',
+				remote: 'RΔ',
+				localFingerprint: 'sha256:local',
+				remoteFingerprint: 'sha256:remote',
+			}));
+			expectAction(item, 'conflict');
+			expect(item.conflictMode).toBe('both');
+		});
+
 		it('adopts when REMOTE_ artifact was deleted and local matches remote', () => {
 			expectAction(decide(input({
 				conflictMode: 'both',

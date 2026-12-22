@@ -37,6 +37,7 @@ export function decide(input: DecisionInput): SyncPlanItem {
  *   local file untouched in place. While `REMOTE_<file>` exists, sync skips the
  *   path. Once the user deletes `REMOTE_<file>`:
  *   - if the local file exists and matches remote → `adopt`
+ *   - if the remote changed since the conflict was recorded → new `both` conflict
  *   - if the local file exists and differs → `upload`
  *   - if local is absent and remote exists → `download` (safe restore)
  *   - if both absent → `forget`
@@ -65,6 +66,9 @@ function decideConflictMode(input: DecisionInput): SyncPlanItem {
 	if (input.local !== 'L0') {
 		if (input.remote !== 'R0' && fingerprintsMatch(input)) {
 			return plan(input.path, 'adopt');
+		}
+		if (input.remoteChangedSinceConflict) {
+			return planConflict(input.path, 'both');
 		}
 		return plan(input.path, 'upload');
 	}

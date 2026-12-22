@@ -14,13 +14,13 @@ import {
 	VaultLike,
 } from '../types';
 import { readVaultFile, toArrayBuffer } from '../utils/vaultFiles';
-import { pathSegments } from '../utils/paths';
 import { fingerprint } from '../utils/fingerprint';
 import { S3Provider } from '../storage/S3Provider';
 import { SyncJournal } from './SyncJournal';
 
 const MAX_CONCURRENCY = 4;
-const MAX_ERRORS = 3;
+const FAILURES_PER_CONNECTION_CHECK = 3;
+const MAX_CONSECUTIVE_FAILURES = 50;
 
 export class SyncExecutor {
 	constructor(
@@ -39,7 +39,9 @@ export class SyncExecutor {
 			errors: [],
 		};
 
-		let errorCount = 0;
+		let uncheckedFailures = 0;
+		let consecutiveFailures = 0;
+		let stopped = false;
 		let completed = 0;
 		let planIndex = 0;
 		const inFlight = new Set<Promise<void>>();
@@ -54,17 +56,25 @@ export class SyncExecutor {
 		const runLoop = async (): Promise<void> => {
 			if (plan.length > 0) reportProgress();
 			while (planIndex < plan.length || inFlight.size > 0) {
+				if (!stopped && uncheckedFailures >= FAILURES_PER_CONNECTION_CHECK) {
+					uncheckedFailures = 0;
+					stopped = consecutiveFailures >= MAX_CONSECUTIVE_FAILURES || !(await this.isS3Reachable());
+				}
 				while (
 					inFlight.size < MAX_CONCURRENCY &&
 					planIndex < plan.length &&
-					errorCount < MAX_ERRORS
+					!stopped
 				) {
 					const item = plan[planIndex]!;
 					planIndex++;
 
 					const promise = this.executeItem(item, result)
+						.then(() => {
+							consecutiveFailures = 0;
+						})
 						.catch((error: unknown) => {
-							errorCount++;
+							uncheckedFailures++;
+							consecutiveFailures++;
 							result.errors.push(this.toSyncError(item.path, item.action, error));
 						})
 						.finally(() => {
@@ -86,9 +96,29 @@ export class SyncExecutor {
 
 		await this.journal.withBatch(runLoop);
 
+		const remaining = plan.length - planIndex;
+		if (remaining > 0) {
+			result.errors.push({
+				path: '',
+				action: 'skip',
+				message: `Sync stopped after repeated failures; ${remaining} change(s) were not attempted.`,
+				recoverable: true,
+			});
+		}
+
 		result.conflicts = await this.journal.getAllConflicts();
 		result.completedAt = Date.now();
 		return result;
+	}
+
+	/** Distinguishes a few broken files, which must not hold up the rest, from an outage. */
+	private async isS3Reachable(): Promise<boolean> {
+		try {
+			await this.s3Provider.testConnection();
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	private async executeItem(item: SyncPlanItem, result: SyncResult): Promise<void> {
@@ -203,8 +233,7 @@ export class SyncExecutor {
 	}
 
 	private async executeDownload(item: SyncPlanItem): Promise<void> {
-		const downloaded = item.prefetchedRemote
-			?? await this.s3Provider.downloadFileWithMetadata(item.remoteKey ?? item.path);
+		const downloaded = await this.s3Provider.downloadFileWithMetadata(item.remoteKey ?? item.path);
 		if (!downloaded) {
 			throw new Error(`Remote file disappeared during sync: ${item.path}`);
 		}
@@ -287,15 +316,21 @@ export class SyncExecutor {
 	/**
 	 * Non-destructive conflict handling:
 	 * - Local file stays untouched at its original path (no broken wikilinks or closed tabs).
-	 * - For `both` and `remote-only`, the remote version is saved beside it as `REMOTE_<file>`.
+	 * - For `both` and `remote-only`, the remote version is saved beside it at the planner's `REMOTE_` path.
 	 * - For `local-only`, the local file stays in place and the conflict is resolved via the modal.
 	 */
 	private async executeConflict(item: SyncPlanItem): Promise<void> {
 		const mode: ConflictMode = item.conflictMode ?? 'both';
-		const segments = pathSegments(item.path);
-		const fileName = segments[segments.length - 1] ?? item.path;
-		const dir = segments.slice(0, -1).join('/');
-		const remoteArtifactPath = dir ? `${dir}/REMOTE_${fileName}` : `REMOTE_${fileName}`;
+		const remoteArtifactPath = item.conflictArtifactPath;
+
+		if (mode !== 'local-only') {
+			if (!remoteArtifactPath) {
+				throw new Error(`Missing conflict copy path for ${item.path}`);
+			}
+			if (!item.replaceConflictArtifact && await this.vault.getAbstractFileByPath(remoteArtifactPath)) {
+				throw new Error(`File ${remoteArtifactPath} appeared since planning. Skipping conflict.`);
+			}
+		}
 
 		if (mode === 'both' || mode === 'local-only') {
 			const localPath = item.localPath ?? item.path;
@@ -311,8 +346,7 @@ export class SyncExecutor {
 		let remoteFingerprint: string | undefined;
 
 		if (mode === 'both' || mode === 'remote-only') {
-			downloaded = item.prefetchedRemote
-				?? await this.s3Provider.downloadFileWithMetadata(item.remoteKey ?? item.path);
+			downloaded = await this.s3Provider.downloadFileWithMetadata(item.remoteKey ?? item.path);
 			if (downloaded) {
 				remoteEtag = downloaded.etag;
 				remoteFingerprint = downloaded.fingerprint ?? await fingerprint(downloaded.content);
@@ -333,7 +367,7 @@ export class SyncExecutor {
 		};
 		await this.journal.setConflict(record);
 
-		if (downloaded) {
+		if (downloaded && remoteArtifactPath) {
 			try {
 				await this.writeLocalFile(remoteArtifactPath, downloaded.content);
 			} catch (error) {

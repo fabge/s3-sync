@@ -2,8 +2,9 @@
 module.exports = {
     preset: 'ts-jest',
     testEnvironment: 'node',
-    roots: ['<rootDir>/tests'],
+    roots: ['<rootDir>/src', '<rootDir>/cli', '<rootDir>/tests'],
     testMatch: ['**/*.test.ts'],
+    collectCoverageFrom: ['src/**/*.ts', 'cli/**/*.ts'],
     setupFilesAfterEnv: ['<rootDir>/tests/setup.ts'],
     moduleNameMapper: {
         '^obsidian$': '<rootDir>/tests/__mocks__/obsidian.ts',

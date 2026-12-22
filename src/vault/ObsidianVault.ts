@@ -1,10 +1,7 @@
 import { App, DataAdapter, TAbstractFile, TFile } from 'obsidian';
 import { VaultEntry, VaultFile, VaultFolder, VaultLike } from '../types';
 import { isHiddenPath } from '../utils/paths';
-import { hiddenRoots, isNeverSyncable } from './hiddenPaths';
-
-/** Config trees are shallow; this only exists to stop a symlink cycle. */
-const MAX_HIDDEN_DEPTH = 16;
+import { hiddenRoots, isNeverSyncable, MAX_HIDDEN_DEPTH } from './hiddenPaths';
 
 export function createObsidianVault(app: App, pluginId = 's3-sync'): VaultLike {
 	const vault = app.vault;

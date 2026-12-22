@@ -95,8 +95,10 @@ export interface SyncPlanItem {
 	expectLocalAbsent?: boolean;
 	/** Content fingerprint already computed by the planner. */
 	localFingerprint?: string;
-	/** Remote content already fetched by the planner when metadata lacked a fingerprint. */
-	prefetchedRemote?: S3DownloadResult;
+	/** Free path for the `REMOTE_` copy of a `both` or `remote-only` conflict. */
+	conflictArtifactPath?: string;
+	/** The file at `conflictArtifactPath` is our own interrupted write and may be overwritten. */
+	replaceConflictArtifact?: boolean;
 	/** Source path/key/ETag when `action === 'rename-remote'`. */
 	renameFromPath?: string;
 	renameFromRemoteKey?: string;
@@ -110,6 +112,12 @@ export interface SyncResult {
 	filesDeleted: number;
 	conflicts: ConflictRecord[];
 	errors: SyncError[];
+	/** The changed-files threshold stopped this sync; the user may choose to run it anyway. */
+	exceededChangeLimit?: boolean;
+}
+
+export interface SyncOptions {
+	ignoreChangeLimit?: boolean;
 }
 
 export interface SyncError {
@@ -129,6 +137,7 @@ export interface DecisionInput {
 	conflictMode?: ConflictMode;
 	conflictArtifactIncomplete?: boolean;
 	hasConflictArtifacts: boolean;
+	remoteChangedSinceConflict?: boolean;
 	localFingerprint?: string;
 	remoteFingerprint?: string;
 }

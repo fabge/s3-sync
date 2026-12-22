@@ -12,6 +12,15 @@ describe('Path Utils', () => {
             expect(matchesAnyGlob('file.pdf', patterns)).toBe(false);
         });
 
+        it('matches **/ at any depth including the root', () => {
+            expect(matchesAnyGlob('workspace.json', ['**/workspace*'])).toBe(true);
+            expect(matchesAnyGlob('a/b/workspace.json', ['**/workspace*'])).toBe(true);
+            expect(matchesAnyGlob('my-workspace.json', ['**/workspace*'])).toBe(false);
+            expect(matchesAnyGlob('a/b.md', ['a/**/b.md'])).toBe(true);
+            expect(matchesAnyGlob('a/x/y/b.md', ['a/**/b.md'])).toBe(true);
+            expect(matchesAnyGlob('ab.md', ['a/**/b.md'])).toBe(false);
+        });
+
         it('should return false for empty patterns', () => {
             expect(matchesAnyGlob('file.md', [])).toBe(false);
         });

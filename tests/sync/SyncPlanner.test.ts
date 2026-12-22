@@ -688,7 +688,7 @@ describe('SyncPlanner', () => {
 			expect(plan.changedSyncedFileCount).toBe(0);
 		});
 
-		it('re-conflicts when user manually deletes REMOTE_ artifact but remote was edited again meanwhile', async () => {
+		it('tells the decision table when the remote changed after the conflict was recorded', async () => {
 			addVaultFile('note.md', 'local resolved', 200, 14);
 			s3Provider.listObjects.mockResolvedValue([
 				createRemoteObject({ key: 'note.md', etag: '"etag-newer"' }),
@@ -701,17 +701,13 @@ describe('SyncPlanner', () => {
 					remoteEtag: 'etag-original',
 				}),
 			]);
-			mockedDecide.mockReturnValue(createPlanItem('note.md', 'upload'));
+			mockedDecide.mockReturnValue(createPlanItem('note.md', 'skip'));
 
-			const plan = await planner.buildPlan();
+			await planner.buildPlan();
 
-			expect(plan.items).toEqual([
-				expect.objectContaining({
-					path: 'note.md',
-					action: 'conflict',
-					conflictMode: 'both',
-				}),
-			]);
+			expect(mockedDecide).toHaveBeenCalledWith(expect.objectContaining({
+				remoteChangedSinceConflict: true,
+			}));
 		});
 	});
 

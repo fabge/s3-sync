@@ -6,6 +6,7 @@ jest.mock('../../src/storage/S3Provider', () => ({
 
 jest.mock('../../src/sync/SyncJournal', () => ({
 	SyncJournal: jest.fn(),
+	DESTINATION_FINGERPRINT_KEY: 'destinationFingerprint',
 }));
 
 jest.mock('../../src/sync/SyncPlanner', () => ({
@@ -368,7 +369,7 @@ describe('SyncEngine', () => {
 			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
 			context.planner.buildPlan.mockResolvedValueOnce(createPlan(
 				[createPlanItem('notes/one.md', 'upload'), createPlanItem('notes/two.md', 'upload')],
-				{ syncedFileCount: 2, changedSyncedFileCount: 2 },
+				{ syncedFileCount: 9, changedSyncedFileCount: 5 },
 			));
 
 			const result = await context.engine.sync();
@@ -376,8 +377,22 @@ describe('SyncEngine', () => {
 			expect(result.errors).not.toHaveLength(0);
 			expect(result.errors[0]?.recoverable).toBe(false);
 			expect(result.errors[0]?.message).toContain('protection threshold');
+			expect(result.exceededChangeLimit).toBe(true);
 			expect(context.executor.execute).not.toHaveBeenCalled();
 			consoleErrorSpy.mockRestore();
+		});
+
+		it('runs a plan over the threshold when the user chose to ignore it', async () => {
+			const context = createEngineContext();
+			context.planner.buildPlan.mockResolvedValueOnce(createPlan(
+				[createPlanItem('notes/one.md', 'upload')],
+				{ syncedFileCount: 9, changedSyncedFileCount: 9 },
+			));
+
+			const result = await context.engine.sync(undefined, { ignoreChangeLimit: true });
+
+			expect(result.errors).toEqual([]);
+			expect(context.executor.execute).toHaveBeenCalledTimes(1);
 		});
 
 		it('does not block when only new files change and the synced set is untouched', async () => {

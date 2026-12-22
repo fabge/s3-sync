@@ -1,5 +1,5 @@
 import nodeCrypto from 'crypto';
-import { generateUuid, hmacSha256, hmacSha256Js, sha256, sha256Js, toHex } from '../../src/utils/sha256';
+import { hmacSha256, hmacSha256Js, sha256, sha256Js, toHex } from '../../src/utils/sha256';
 
 function nodeSha256Hex(input: Uint8Array): string {
 	return nodeCrypto.createHash('sha256').update(input).digest('hex');
@@ -54,7 +54,6 @@ describe('sha256 / hmacSha256', () => {
 			const data = enc.encode('ios non-secure context test');
 			expect(toHex(await sha256(data))).toBe(nodeSha256Hex(data));
 			expect(toHex(await hmacSha256(enc.encode('key'), data))).toBe(nodeHmacSha256Hex(enc.encode('key'), data));
-			expect(generateUuid()).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 		} finally {
 			Object.defineProperty(globalThis, 'crypto', { value: originalCrypto, configurable: true });
 		}

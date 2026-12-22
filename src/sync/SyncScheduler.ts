@@ -4,6 +4,7 @@ import { SyncEngine } from './SyncEngine';
 import {
 	cloneSettings,
 	S3SyncSettings,
+	SyncOptions,
 	SyncProgressCallback,
 	SyncResult,
 } from '../types';
@@ -80,7 +81,7 @@ export class SyncScheduler {
 		this.isEnabled = false;
 	}
 
-	/** Schedule a debounced auto-sync after a local vault edit. */
+	/** Schedule a debounced auto-sync after a local vault edit, waiting out a running sync. */
 	notifyLocalChange(): void {
 		if (!this.isEnabled || !this.settings.syncEnabled || !this.settings.autoSyncEnabled) {
 			return;
@@ -90,6 +91,10 @@ export class SyncScheduler {
 		}
 		this.debounceId = window.setTimeout(() => {
 			this.debounceId = null;
+			if (this.syncEngine.isInProgress()) {
+				this.notifyLocalChange();
+				return;
+			}
 			void this.triggerSync('auto');
 		}, this.debounceMs);
 	}
@@ -108,7 +113,7 @@ export class SyncScheduler {
 		void this.triggerSync('auto');
 	}
 
-	async triggerSync(source: SyncTriggerSource = 'manual'): Promise<SyncResult | null> {
+	async triggerSync(source: SyncTriggerSource = 'manual', options?: SyncOptions): Promise<SyncResult | null> {
 		if (this.syncEngine.isInProgress()) {
 			return null;
 		}
@@ -119,7 +124,7 @@ export class SyncScheduler {
 
 		this.onSyncStart?.(source);
 
-		const result = await this.syncEngine.sync(this.onSyncProgress);
+		const result = await this.syncEngine.sync(this.onSyncProgress, options);
 		this.lastCompletedAt = Date.now();
 		this.onSyncComplete?.(result, source);
 		return result;

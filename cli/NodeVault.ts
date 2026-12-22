@@ -1,9 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { VaultEntry, VaultFile, VaultFolder, VaultLike } from '../src/types';
-import { hiddenRoots, isNeverSyncable } from '../src/vault/hiddenPaths';
-
-const MAX_HIDDEN_DEPTH = 16;
+import { hiddenRoots, isNeverSyncable, MAX_HIDDEN_DEPTH } from '../src/vault/hiddenPaths';
 
 export interface NodeVault extends VaultLike {
 	/** Refresh the in-memory index of visible vault files before planning. */
@@ -124,7 +122,8 @@ export function createNodeVault(
 				let st;
 				try {
 					st = await fs.lstat(full);
-				} catch {
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 					continue;
 				}
 				if (st.isSymbolicLink()) {

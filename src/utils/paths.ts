@@ -21,7 +21,7 @@ export function normalizePrefix(prefix: string): string {
 
 const globRegexCache = new Map<string, RegExp>();
 
-/** `*` matches within a path segment; `**` matches across segments. */
+/** `*` matches within a path segment; `**` matches across segments, and `**\/` also matches no segment. */
 function matchGlob(path: string, rawPattern: string): boolean {
 	const normalized = normalizePath(path);
 	const pattern = normalizePath(rawPattern);
@@ -29,10 +29,12 @@ function matchGlob(path: string, rawPattern: string): boolean {
 	let regex = globRegexCache.get(pattern);
 	if (!regex) {
 		const regexPattern = pattern
+			.replace(/(^|\/)\*\*\//g, '$1<<<GLOBSTAR_DIR>>>')
 			.replace(/\*\*/g, '<<<GLOBSTAR>>>')
 			.replace(/\*/g, '<<<STAR>>>')
 			.replace(/[.+?^${}()|[\]\\]/g, '\\$&')
 			.replace(/<<<STAR>>>/g, '[^/]*')
+			.replace(/<<<GLOBSTAR_DIR>>>/g, '(?:.*/)?')
 			.replace(/<<<GLOBSTAR>>>/g, '.*');
 		regex = new RegExp(`^${regexPattern}$`);
 		globRegexCache.set(pattern, regex);

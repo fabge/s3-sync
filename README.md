@@ -10,7 +10,7 @@ Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies.
 - **Non-destructive conflicts** — leaves your local note in place (preserving wikilinks and open tabs) and saves the remote copy beside it as `REMOTE_<filename>`
 - **Rename detection** — local renames use S3 `CopyObject` + conditional `DELETE` instead of re-uploading and do not trip the mass-modification guard
 - **Unicode NFC normalization** — normalizes macOS/iOS NFD paths to canonical NFC across local, journal, and S3 keys
-- **Protect-modify guard** — aborts sync when too large a share of already-synced files would change at once
+- **Protect-modify guard** — aborts sync when too large a share of already-synced files would change at once, until you confirm
 
 ## Quick start
 
@@ -34,8 +34,8 @@ Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies.
 | **Auto-sync** | Syncs automatically after edits (10s debounce), when returning to Obsidian, and on a periodic fallback interval. |
 | **Sync interval** | Fallback interval for auto-sync: 1, 2, 5, 10, 15, or 30 minutes. |
 | **Sync on startup** | Runs one sync after Obsidian finishes loading the vault. |
-| **Abort if changed files exceed threshold** | Aborts sync when the share of already-synced files that would change exceeds the threshold. The first sync to a destination is exempt; use 100 to disable. |
-| **Exclude patterns** | One glob pattern per line for files or folders that should never be synced. |
+| **Abort if changed files exceed threshold** | Pauses sync when at least 5 already-synced files, and more than this share of them, would change. **Sync now** then offers to sync anyway. The first sync to a destination is exempt; use 100 to disable. |
+| **Exclude patterns** | One glob pattern per line for files or folders that should never be synced. `*` stays within a folder and `**/` matches any depth, including the vault root. |
 | **Sync hidden folders** | One glob per line opting dot-prefixed folders into sync, for example `.claude/**`. |
 | **Reset sync journal** | Clears remembered baselines for the current destination so the next sync starts fresh. |
 
@@ -53,11 +53,9 @@ When both sides diverge in incompatible ways:
 - **Edited locally, deleted remotely**: your local file stays untouched at its original path.
 - **Deleted locally, edited remotely**: the remote copy is saved as `REMOTE_<filename>`.
 
+If `REMOTE_<filename>` is already taken, the copy is named `REMOTE_2_<filename>` and so on.
+
 Open the conflict modal from the status bar (desktop), the ribbon icon (mobile or desktop when conflicts exist), or the **Show conflicts** command. You can resolve conflicts individually (**Keep local** / **Keep remote**) or in bulk (two-click confirmation). Deleting `REMOTE_<filename>` manually resolves a `both` conflict in favor of the local file unless the remote copy changed again in the meantime, in which case a fresh conflict is raised instead of overwriting the newer remote edit.
-
-## Upgrading from an earlier version
-
-Resolve any open `LOCAL_` / `REMOTE_` conflicts before installing this version so old conflict artifacts are not uploaded as ordinary notes.
 
 ## Headless CLI (Linux / macOS)
 
@@ -70,7 +68,7 @@ node dist/s3-sync-cli.mjs conflicts --vault ~/notes
 node dist/s3-sync-cli.mjs resolve remote --vault ~/notes
 ```
 
-Credentials are read from `<vault>/.obsidian/plugins/s3-sync/data.json` and can be overridden with `S3_SYNC_REGION`, `S3_SYNC_BUCKET`, `S3_SYNC_PREFIX`, `S3_SYNC_ACCESS_KEY_ID`, and `S3_SYNC_SECRET_ACCESS_KEY` (ambient `AWS_*` shell variables are ignored). The CLI refuses directories without an `.obsidian` folder unless `--init` is passed, and aborts on symlinks rather than treating them as deleted. A lockfile at `.obsidian/plugins/s3-sync/sync.lock` prevents overlapping runs. Exit codes: `0` clean sync, `2` unresolved conflicts, `1` error.
+Credentials are read from `<vault>/.obsidian/plugins/s3-sync/data.json` and can be overridden with `S3_SYNC_REGION`, `S3_SYNC_BUCKET`, `S3_SYNC_PREFIX`, `S3_SYNC_ACCESS_KEY_ID`, and `S3_SYNC_SECRET_ACCESS_KEY` (ambient `AWS_*` shell variables are ignored). The CLI refuses directories without an `.obsidian` folder unless `--init` is passed, and aborts on symlinks rather than treating them as deleted. A lockfile at `.obsidian/plugins/s3-sync/sync.lock` prevents overlapping CLI runs. Pass `--force` to `sync` to exceed the changed-files threshold once. Exit codes: `0` clean sync, `2` unresolved conflicts, `1` error.
 
 ## Commands
 
