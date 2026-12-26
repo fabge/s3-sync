@@ -170,9 +170,11 @@ export class SyncEngine {
 		this.isSyncing = true;
 		try {
 			const conflicts = await this.journal.getAllConflicts();
-			for (const conflict of conflicts) {
-				await this.applyConflictResolution(conflict, choice);
-			}
+			await this.journal.withBatch(async () => {
+				for (const conflict of conflicts) {
+					await this.applyConflictResolution(conflict, choice);
+				}
+			});
 			return conflicts.length;
 		} finally {
 			this.isSyncing = false;

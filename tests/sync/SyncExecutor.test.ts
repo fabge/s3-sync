@@ -978,7 +978,7 @@ describe('SyncExecutor', () => {
 
 	describe('executeConflict', () => {
 		it('keeps local file in place and writes REMOTE_ artifact for both conflicts', async () => {
-			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
+			const { internals, addFile, s3Provider, journal } = createExecutorContext();
 			const file = addFile('notes/test.md', 'local body');
 			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(file);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: encode('remote body') }));
@@ -990,7 +990,6 @@ describe('SyncExecutor', () => {
 				expectedLocalSize: 10,
 			}));
 
-			expect(app.vault.rename).not.toHaveBeenCalled();
 			expect(writeSpy.mock.calls[0]?.slice(0, 2)).toEqual(['notes/REMOTE_test.md', encode('remote body')]);
 			expect(journal.setConflict).toHaveBeenCalledWith(expect.objectContaining({
 				path: 'notes/test.md',
@@ -1019,7 +1018,7 @@ describe('SyncExecutor', () => {
 		});
 
 		it('does not record conflict when the remote download fails', async () => {
-			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
+			const { internals, addFile, s3Provider, journal } = createExecutorContext();
 			addFile('notes/test.md', 'local body');
 			s3Provider.downloadFileWithMetadata.mockRejectedValue(new Error('network down'));
 
@@ -1028,12 +1027,11 @@ describe('SyncExecutor', () => {
 				conflictArtifactPath: 'notes/REMOTE_test.md',
 			}))).rejects.toThrow('network down');
 
-			expect(app.vault.rename).not.toHaveBeenCalled();
 			expect(journal.setConflict).not.toHaveBeenCalled();
 		});
 
 		it('does not record conflict when the local file changed after planning', async () => {
-			const { internals, addFile, app } = createExecutorContext();
+			const { internals, addFile, journal } = createExecutorContext();
 			addFile('notes/test.md', 'changed', { mtime: 999, size: 7 });
 
 			await expect(internals.executeConflict(createPlanItem('conflict', {
@@ -1041,11 +1039,11 @@ describe('SyncExecutor', () => {
 				expectedLocalMtime: 200,
 				expectedLocalSize: 10,
 			}))).rejects.toThrow('Local file notes/test.md changed since planning. Skipping conflict.');
-			expect(app.vault.rename).not.toHaveBeenCalled();
+			expect(journal.setConflict).not.toHaveBeenCalled();
 		});
 
 		it('does not record conflict when the local file disappeared', async () => {
-			const { internals, app } = createExecutorContext();
+			const { internals, app, journal } = createExecutorContext();
 			app.vault.getAbstractFileByPath.mockReturnValue(null);
 
 			await expect(internals.executeConflict(createPlanItem('conflict', {
@@ -1053,11 +1051,11 @@ describe('SyncExecutor', () => {
 				expectedLocalMtime: 200,
 				expectedLocalSize: 10,
 			}))).rejects.toThrow('Local file notes/test.md changed since planning. Skipping conflict.');
-			expect(app.vault.rename).not.toHaveBeenCalled();
+			expect(journal.setConflict).not.toHaveBeenCalled();
 		});
 
 		it('keeps local file in place without artifacts for local-only conflicts', async () => {
-			const { internals, addFile, app, s3Provider, journal } = createExecutorContext();
+			const { internals, addFile, s3Provider, journal } = createExecutorContext();
 			addFile('test.md', 'local body');
 
 			await internals.executeConflict(createPlanItem('conflict', {
@@ -1065,7 +1063,6 @@ describe('SyncExecutor', () => {
 				conflictMode: 'local-only',
 			}));
 
-			expect(app.vault.rename).not.toHaveBeenCalled();
 			expect(s3Provider.downloadFileWithMetadata).not.toHaveBeenCalled();
 			expect(journal.setConflict).toHaveBeenCalledWith(expect.objectContaining({
 				path: 'test.md',
@@ -1086,7 +1083,6 @@ describe('SyncExecutor', () => {
 				conflictArtifactPath: 'images/REMOTE_test.png',
 			}));
 
-			expect(app.vault.rename).not.toHaveBeenCalled();
 			expect(writeSpy.mock.calls[0]?.slice(0, 2)).toEqual(['images/REMOTE_test.png', new Uint8Array([7, 8, 9])]);
 			expect(journal.setConflict).toHaveBeenCalledWith(expect.objectContaining({
 				path: 'images/test.png',

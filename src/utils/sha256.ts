@@ -136,24 +136,21 @@ function hasSubtleCrypto(): boolean {
 
 export async function sha256(data: Uint8Array): Promise<Uint8Array> {
 	if (hasSubtleCrypto()) {
-		const copy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-		return new Uint8Array(await crypto.subtle.digest('SHA-256', copy));
+		return new Uint8Array(await crypto.subtle.digest('SHA-256', data));
 	}
 	return sha256Js(data);
 }
 
 export async function hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
 	if (hasSubtleCrypto()) {
-		const keyCopy = key.buffer.slice(key.byteOffset, key.byteOffset + key.byteLength);
-		const dataCopy = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
 		const cryptoKey = await crypto.subtle.importKey(
 			'raw',
-			keyCopy,
+			key,
 			{ name: 'HMAC', hash: 'SHA-256' },
 			false,
 			['sign'],
 		);
-		return new Uint8Array(await crypto.subtle.sign('HMAC', cryptoKey, dataCopy));
+		return new Uint8Array(await crypto.subtle.sign('HMAC', cryptoKey, data));
 	}
 	return hmacSha256Js(key, data);
 }
