@@ -14,19 +14,12 @@ export type SyncTriggerSource = 'manual' | 'auto';
 const DEFAULT_DEBOUNCE_MS = 10_000;
 const DEFAULT_RESUME_COOLDOWN_MS = 30_000;
 
-export interface SyncSchedulerOptions {
-	debounceMs?: number;
-	resumeCooldownMs?: number;
-}
-
 export class SyncScheduler {
 	private intervalId: ReturnType<typeof setInterval> | null = null;
 	private debounceId: ReturnType<typeof setTimeout> | null = null;
 	private isEnabled = false;
 	private lastCompletedAt = 0;
 	private settings: S3SyncSettings;
-	private debounceMs: number;
-	private resumeCooldownMs: number;
 
 	private onSyncStart?: (source: SyncTriggerSource) => void;
 	private onSyncProgress?: SyncProgressCallback;
@@ -35,11 +28,8 @@ export class SyncScheduler {
 	constructor(
 		private syncEngine: SyncEngine,
 		settings: S3SyncSettings,
-		options?: SyncSchedulerOptions,
 	) {
 		this.settings = cloneSettings(settings);
-		this.debounceMs = options?.debounceMs ?? DEFAULT_DEBOUNCE_MS;
-		this.resumeCooldownMs = options?.resumeCooldownMs ?? DEFAULT_RESUME_COOLDOWN_MS;
 	}
 
 	setCallbacks(callbacks: {
@@ -96,7 +86,7 @@ export class SyncScheduler {
 				return;
 			}
 			void this.triggerSync('auto');
-		}, this.debounceMs);
+		}, DEFAULT_DEBOUNCE_MS);
 	}
 
 	/**
@@ -109,7 +99,7 @@ export class SyncScheduler {
 			return;
 		}
 		if (this.syncEngine.isInProgress()) return;
-		if (Date.now() - this.lastCompletedAt < this.resumeCooldownMs) return;
+		if (Date.now() - this.lastCompletedAt < DEFAULT_RESUME_COOLDOWN_MS) return;
 		void this.triggerSync('auto');
 	}
 

@@ -200,7 +200,6 @@ async function main(): Promise<void> {
 				}
 			}
 			process.exit(conflicts.length > 0 ? 2 : 0);
-			return;
 		}
 
 		case 'reset': {

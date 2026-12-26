@@ -358,8 +358,7 @@ export class S3Provider {
 		return `"${normalizeEntityTag(etag)}"`;
 	}
 
-	private buildEndpoint(key: string): { host: string; path: string } {
-		const region = this.settings.region || 'eu-central-1';
+	private buildEndpoint(key: string, region: string): { host: string; path: string } {
 		const bucket = this.settings.bucket;
 		const bucketError = validateBucket(bucket);
 		if (bucketError) throw new Error(bucketError);
@@ -400,7 +399,7 @@ export class S3Provider {
 		},
 	): Promise<HttpResponse> {
 		const region = this.settings.region || 'eu-central-1';
-		const { host, path } = this.buildEndpoint(key);
+		const { host, path } = this.buildEndpoint(key, region);
 
 		let lastError: unknown;
 		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
