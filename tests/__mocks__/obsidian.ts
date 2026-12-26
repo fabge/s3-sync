@@ -4,6 +4,18 @@ export class App {
 	vault!: Vault;
 }
 
+export class Modal {
+	constructor(public app: App) {}
+
+	setTitle(): void {}
+
+	open(): void {
+		this.onOpen();
+	}
+
+	onOpen(): void {}
+}
+
 export class Vault {
 	private files: Map<string, MockFile> = new Map();
 	configDir = '.obsidian';

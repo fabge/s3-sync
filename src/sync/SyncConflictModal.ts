@@ -17,14 +17,15 @@ export class SyncConflictModal extends Modal {
 	constructor(
 		app: App,
 		private onSyncAgain: () => void,
-		private onResolveOne: (path: string, choice: ConflictResolutionChoice) => Promise<void>,
+		/** Returns the conflicts that remain, which include this one if it could not be resolved. */
+		private onResolveOne: (path: string, choice: ConflictResolutionChoice) => Promise<ConflictRecord[]>,
 		private onResolveAll: (choice: ConflictResolutionChoice) => void,
 	) {
 		super(app);
 	}
 
 	openFor(conflicts: ConflictRecord[]): void {
-		this.conflicts = conflicts.map((c) => ({ ...c }));
+		this.conflicts = conflicts;
 		this.armedBulkChoice = null;
 		this.open();
 	}
@@ -112,8 +113,7 @@ export class SyncConflictModal extends Modal {
 	}
 
 	private async handleResolveOne(path: string, choice: ConflictResolutionChoice): Promise<void> {
-		await this.onResolveOne(path, choice);
-		this.conflicts = this.conflicts.filter((c) => c.path !== path);
+		this.conflicts = await this.onResolveOne(path, choice);
 		this.armedBulkChoice = null;
 		this.render();
 	}

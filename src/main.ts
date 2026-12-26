@@ -372,22 +372,24 @@ export default class S3SyncPlugin extends Plugin {
 		);
 	}
 
-	async resolveConflict(path: string, choice: ConflictResolutionChoice): Promise<void> {
+	/** Resolves one conflict and returns those that remain. */
+	async resolveConflict(path: string, choice: ConflictResolutionChoice): Promise<ConflictRecord[]> {
 		if (!this.syncEngine) {
 			new Notice('Sync engine is not initialized yet.');
-			return;
+			return this.lastConflicts;
 		}
 
 		try {
-			await this.syncEngine.resolveConflict(path, choice);
+			const resolved = await this.syncEngine.resolveConflict(path, choice);
 			this.lastConflicts = this.syncJournal
 				? await this.syncJournal.getAllConflicts()
 				: [];
 			this.updateStatusBarFromSettings();
-			new Notice(`Resolved ${path} keeping ${choice}.`);
+			new Notice(resolved ? `Resolved ${path} keeping ${choice}.` : `${path} is no longer in conflict.`);
 		} catch (error) {
 			new Notice(error instanceof Error ? error.message : 'Failed to resolve conflict.');
 		}
+		return this.lastConflicts;
 	}
 
 	async resolveAllConflicts(choice: ConflictResolutionChoice): Promise<void> {
