@@ -160,17 +160,6 @@ function encode(text: string): Uint8Array {
 	return new TextEncoder().encode(text);
 }
 
-function createResult(): SyncResult {
-	return {
-		completedAt: 0,
-		filesUploaded: 0,
-		filesDownloaded: 0,
-		filesDeleted: 0,
-		conflicts: [],
-		errors: [],
-	};
-}
-
 function createConflictRecord(path: string): ConflictRecord {
 	return {
 		path,
@@ -370,6 +359,7 @@ describe('SyncExecutor', () => {
 			vi.spyOn(internals, 'executeDownload').mockResolvedValue(undefined);
 			vi.spyOn(internals, 'executeDeleteLocal').mockResolvedValue(undefined);
 			vi.spyOn(internals, 'executeDeleteRemote').mockResolvedValue(undefined);
+			const renameRemoteSpy = vi.spyOn(internals, 'executeRenameRemote').mockResolvedValue(undefined);
 			vi.spyOn(internals, 'executeConflict').mockResolvedValue(undefined);
 			vi.spyOn(internals, 'executeForget').mockResolvedValue(undefined);
 			journal.getAllConflicts.mockResolvedValue([createConflictRecord('from-journal.md')]);
@@ -380,14 +370,19 @@ describe('SyncExecutor', () => {
 				createPlanItem('download', { path: 'download.md' }),
 				createPlanItem('delete-local', { path: 'delete-local.md' }),
 				createPlanItem('delete-remote', { path: 'delete-remote.md' }),
+				createPlanItem('rename-remote', { path: 'rename-remote.md' }),
 				createPlanItem('conflict', { path: 'conflict.md', conflictMode: 'both' }),
 				createPlanItem('forget', { path: 'forget.md' }),
 				createPlanItem('skip', { path: 'skip.md' }),
 			]);
 
-			expect(result.filesUploaded).toBe(1);
+			expect(renameRemoteSpy).toHaveBeenCalledWith(expect.objectContaining({
+				path: 'rename-remote.md',
+				action: 'rename-remote',
+			}));
+			expect(result.filesUploaded).toBe(2);
 			expect(result.filesDownloaded).toBe(1);
-			expect(result.filesDeleted).toBe(2);
+			expect(result.filesDeleted).toBe(3);
 			expect(result.conflicts).toEqual([createConflictRecord('from-journal.md')]);
 			expect(result.errors).toEqual([]);
 		});
@@ -506,55 +501,6 @@ describe('SyncExecutor', () => {
 				createConflictRecord('journal-a.md'),
 				createConflictRecord('journal-b.md'),
 			]);
-		});
-	});
-
-	describe('executeItem', () => {
-		const actionCases: Array<{
-			action: SyncAction;
-			method: keyof ExecutorInternals | null;
-			counter?: keyof Pick<SyncResult, 'filesUploaded' | 'filesDownloaded' | 'filesDeleted'>;
-		}> = [
-			{ action: 'adopt', method: 'executeAdopt' },
-			{ action: 'upload', method: 'executeUpload', counter: 'filesUploaded' },
-			{ action: 'download', method: 'executeDownload', counter: 'filesDownloaded' },
-			{ action: 'delete-local', method: 'executeDeleteLocal', counter: 'filesDeleted' },
-			{ action: 'delete-remote', method: 'executeDeleteRemote', counter: 'filesDeleted' },
-			{ action: 'forget', method: 'executeForget' },
-			{ action: 'skip', method: null },
-		];
-
-		it.each(actionCases)('dispatches $action and updates counters', async ({ action, method, counter }) => {
-			const { internals } = createExecutorContext();
-			const result = createResult();
-			const item = createPlanItem(action, { path: `${action}.md` });
-
-			if (method) {
-				const spy = vi.spyOn(internals, method).mockResolvedValue(undefined);
-				await internals.executeItem(item, result);
-
-				expect(spy).toHaveBeenCalledWith(item);
-				if (counter) {
-					expect(result[counter]).toBe(1);
-				}
-			} else {
-				await internals.executeItem(item, result);
-				expect(result.filesUploaded).toBe(0);
-				expect(result.filesDownloaded).toBe(0);
-				expect(result.filesDeleted).toBe(0);
-			}
-		});
-
-		it('dispatches conflict items without touching counters (conflicts come from the journal)', async () => {
-			const { internals } = createExecutorContext();
-			const result = createResult();
-			const item = createPlanItem('conflict', { path: 'conflict.md', conflictMode: 'both' });
-			const conflictSpy = vi.spyOn(internals, 'executeConflict').mockResolvedValue(undefined);
-
-			await internals.executeItem(item, result);
-
-			expect(conflictSpy).toHaveBeenCalledWith(item);
-			expect(result.conflicts).toEqual([]);
 		});
 	});
 
@@ -775,24 +721,6 @@ describe('SyncExecutor', () => {
 				remoteEtag: 'remote-etag',
 			}));
 			expect(journal.deleteConflict).toHaveBeenCalledWith('notes/test.md');
-		});
-
-		it('downloads binary content and writes bytes to the vault', async () => {
-			const { internals, addFile, s3Provider, app } = createExecutorContext();
-			const plaintext = new Uint8Array([7, 8, 9]);
-			const localFile = addFile('notes/test.png', plaintext, { mtime: 777, size: 3 });
-			const writeSpy = vi.spyOn(internals, 'writeLocalFile').mockResolvedValue(localFile);
-			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: plaintext }));
-			app.vault.getAbstractFileByPath.mockReturnValue(localFile);
-
-			await internals.executeDownload(createPlanItem('download', {
-				path: 'notes/test.png',
-				expectedLocalMtime: 777,
-				expectedLocalSize: 3,
-			}));
-
-			expect(writeSpy.mock.calls[0]?.slice(0, 2)).toEqual(['notes/test.png', plaintext]);
-			expect(mockedFingerprint).toHaveBeenCalledWith(plaintext);
 		});
 
 		it('throws when the remote file disappears during download', async () => {

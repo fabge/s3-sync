@@ -59,7 +59,6 @@ interface SyncPlannerPrivate {
 	discoverState(): Promise<Map<string, PathContextLike>>;
 	classifyLocal(ctx: PathContextLike): Promise<LocalClassification>;
 	classifyRemote(ctx: PathContextLike): Promise<RemoteClassification>;
-	sortPlan(plan: SyncPlanItem[]): SyncPlanItem[];
 	shouldExclude(path: string): boolean;
 }
 
@@ -364,6 +363,7 @@ describe('SyncPlanner', () => {
 
 			const plan = await planner.buildPlan();
 
+			expect(mockedDecide).toHaveBeenCalledTimes(1);
 			expect(plan.items).toEqual([]);
 		});
 
@@ -427,8 +427,9 @@ describe('SyncPlanner', () => {
 			]);
 		});
 
-		it('sorts non-skip actions by priority order', async () => {
-			addVaultFile('upload-f.md');
+		it('sorts non-skip actions by priority order and alphabetically within the same action', async () => {
+			addVaultFile('upload-z.md');
+			addVaultFile('upload-a.md');
 			addVaultFile('delete-remote-d.md');
 			addVaultFile('adopt-a.md');
 			addVaultFile('conflict-g.md');
@@ -447,7 +448,8 @@ describe('SyncPlanner', () => {
 					'delete-local-c.md': 'delete-local',
 					'delete-remote-d.md': 'delete-remote',
 					'download-e.md': 'download',
-					'upload-f.md': 'upload',
+					'upload-z.md': 'upload',
+					'upload-a.md': 'upload',
 					'conflict-g.md': 'conflict',
 				};
 
@@ -463,6 +465,7 @@ describe('SyncPlanner', () => {
 				'delete-remote',
 				'download',
 				'upload',
+				'upload',
 				'conflict',
 			]);
 			expect(plan.items.map((item) => item.path)).toEqual([
@@ -471,7 +474,8 @@ describe('SyncPlanner', () => {
 				'delete-local-c.md',
 				'delete-remote-d.md',
 				'download-e.md',
-				'upload-f.md',
+				'upload-a.md',
+				'upload-z.md',
 				'conflict-g.md',
 			]);
 		});
@@ -967,24 +971,6 @@ describe('SyncPlanner', () => {
 			expect(s3Provider.headObject).toHaveBeenCalledWith('fallback.md');
 			expect(s3Provider.downloadFileWithMetadata).toHaveBeenCalledWith('fallback.md');
 			expect(mockedFingerprint).toHaveBeenCalledWith(downloaded.content);
-		});
-	});
-
-	describe('sortPlan', () => {
-		it('sorts items with the same action alphabetically by path', () => {
-			const plan = [
-				createPlanItem('zeta.md', 'upload'),
-				createPlanItem('alpha.md', 'upload'),
-				createPlanItem('middle.md', 'upload'),
-			];
-
-			const sorted = getPlannerPrivate(planner).sortPlan(plan);
-
-			expect(sorted.map((item) => item.path)).toEqual([
-				'alpha.md',
-				'middle.md',
-				'zeta.md',
-			]);
 		});
 	});
 
