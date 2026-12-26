@@ -19,7 +19,6 @@ export default tseslint.config(
 			parserOptions: {
 				projectService: {
 					allowDefaultProject: [
-						'eslint.config.js',
 						'manifest.json'
 					]
 				},

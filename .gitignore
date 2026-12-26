@@ -1,5 +1,5 @@
 # VSCode
-.vscode 
+.vscode
 
 # IntelliJ
 *.iml
@@ -8,8 +8,9 @@
 # npm
 node_modules
 
-# Generated build artifact
+# Generated build artifacts
 main.js
+dist/
 
 # Exclude sourcemaps
 *.map
