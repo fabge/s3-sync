@@ -3,6 +3,7 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { parseArgs } from 'node:util';
 import { S3SyncSettings } from '../src/types';
 import { S3Provider } from '../src/storage/S3Provider';
 import { SyncJournal } from '../src/sync/SyncJournal';
@@ -95,47 +96,6 @@ async function withLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
 	throw new Error('Could not acquire sync lock.');
 }
 
-function parseCliArgs(argv: string[]): {
-	positionals: string[];
-	vault: string;
-	init: boolean;
-	force: boolean;
-	conflictPath?: string;
-	json: boolean;
-	help: boolean;
-} {
-	const positionals: string[] = [];
-	let vault = '.';
-	let init = false;
-	let force = false;
-	let conflictPath: string | undefined;
-	let json = false;
-	let help = false;
-
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === '-h' || arg === '--help') {
-			help = true;
-		} else if (arg === '--json') {
-			json = true;
-		} else if (arg === '--init') {
-			init = true;
-		} else if (arg === '--force') {
-			force = true;
-		} else if (arg === '--vault' && argv[i + 1] !== undefined) {
-			vault = argv[++i]!;
-		} else if (arg === '--path' && argv[i + 1] !== undefined) {
-			conflictPath = argv[++i]!;
-		} else if (arg.startsWith('-')) {
-			throw new Error(`Unknown option: ${arg}`);
-		} else {
-			positionals.push(arg);
-		}
-	}
-
-	return { positionals, vault, init, force, conflictPath, json, help };
-}
-
 async function ensureVaultDirectory(vaultRoot: string, configDir: string, init: boolean): Promise<void> {
 	const configPath = path.join(vaultRoot, configDir);
 	try {
@@ -157,8 +117,18 @@ async function ensureVaultDirectory(vaultRoot: string, configDir: string, init: 
 }
 
 async function main(): Promise<void> {
-	const args = parseCliArgs(process.argv.slice(2));
-	const command = args.positionals[0];
+	const { values: args, positionals } = parseArgs({
+		allowPositionals: true,
+		options: {
+			vault: { type: 'string', default: '.' },
+			path: { type: 'string' },
+			init: { type: 'boolean', default: false },
+			force: { type: 'boolean', default: false },
+			json: { type: 'boolean', default: false },
+			help: { type: 'boolean', short: 'h', default: false },
+		},
+	});
+	const command = positionals[0];
 	if (args.help || !command) {
 		console.log(USAGE);
 		process.exit(args.help ? 0 : 1);
@@ -210,14 +180,14 @@ async function main(): Promise<void> {
 		}
 
 		case 'resolve': {
-			const choice = args.positionals[1];
+			const choice = positionals[1];
 			if (choice !== 'local' && choice !== 'remote') {
 				console.error('Expected `resolve local` or `resolve remote`.');
 				process.exit(1);
 			}
 			const count = await withVaultLock(async () => {
-				if (args.conflictPath) {
-					return (await engine.resolveConflict(args.conflictPath, choice)) ? 1 : 0;
+				if (args.path) {
+					return (await engine.resolveConflict(args.path, choice)) ? 1 : 0;
 				}
 				return await engine.resolveAllConflicts(choice);
 			});
