@@ -1,3 +1,4 @@
+import { describe, expect, it } from 'vitest';
 import nodeCrypto from 'crypto';
 import { hmacSha256, hmacSha256Js, sha256, sha256Js, toHex } from '../../src/utils/sha256';
 

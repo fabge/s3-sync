@@ -12,8 +12,8 @@
 		"build": "tsc -p tsconfig.test.json && node esbuild.config.mjs production && npm run build:cli",
 		"build:cli": "esbuild cli/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/s3-sync-cli.mjs && chmod +x dist/s3-sync-cli.mjs",
 		"lint": "eslint .",
-		"test": "jest",
-		"test:watch": "jest --watch"
+		"test": "vitest run",
+		"test:watch": "vitest"
 	},
 	"keywords": [
 		"obsidian",
@@ -24,15 +24,13 @@
 	"author": "fabian",
 	"license": "MIT",
 	"devDependencies": {
-		"@types/jest": "^30.0.0",
 		"@types/node": "^22.20.8",
-		"esbuild": "0.25.5",
+		"esbuild": "0.28.2",
 		"eslint-plugin-obsidianmd": "0.1.9",
 		"globals": "14.0.0",
-		"jest": "^30.5.2",
 		"obsidian": "^1.7.2",
-		"ts-jest": "^29.4.15",
 		"typescript": "^5.8.3",
-		"typescript-eslint": "8.35.1"
+		"typescript-eslint": "8.35.1",
+		"vitest": "^5.1.2"
 	}
 }

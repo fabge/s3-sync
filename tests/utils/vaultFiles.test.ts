@@ -1,3 +1,4 @@
+import { describe, expect, it, vi } from 'vitest';
 import { readVaultFile, toArrayBuffer } from '../../src/utils/vaultFiles';
 import { VaultFile, VaultLike } from '../../src/types';
 
@@ -6,7 +7,7 @@ describe('vaultFiles', () => {
 		it('reads every file as raw bytes through vault.readBinary', async () => {
 			const bytes = new Uint8Array([1, 2, 3, 4]);
 			const file: VaultFile = { path: 'note.md', stat: { mtime: 100, size: 4 } };
-			const readBinary = jest.fn().mockResolvedValue(bytes.buffer);
+			const readBinary = vi.fn().mockResolvedValue(bytes.buffer);
 			const vault = { readBinary } as unknown as VaultLike;
 
 			const result = await readVaultFile(vault, file);

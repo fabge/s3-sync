@@ -1,3 +1,4 @@
+import { describe, expect, it, vi } from 'vitest';
 import { SyncEngine } from '../../src/sync/SyncEngine';
 import { SyncJournal } from '../../src/sync/SyncJournal';
 import { S3Provider } from '../../src/storage/S3Provider';
@@ -43,16 +44,16 @@ describe('conflict crash recovery (two-phase artifactWritten)', () => {
 			protectModifyPercentage: 100,
 		};
 		const s3Provider = {
-			listObjects: jest.fn().mockResolvedValue([{ key: 'note.md', size: remoteBytes.byteLength, etag: '"remote-etag"' }]),
-			headObject: jest.fn().mockResolvedValue({ etag: 'remote-etag', fingerprint: remoteFp }),
-			downloadFileWithMetadata: jest.fn().mockResolvedValue({
+			listObjects: vi.fn().mockResolvedValue([{ key: 'note.md', size: remoteBytes.byteLength, etag: '"remote-etag"' }]),
+			headObject: vi.fn().mockResolvedValue({ etag: 'remote-etag', fingerprint: remoteFp }),
+			downloadFileWithMetadata: vi.fn().mockResolvedValue({
 				content: remoteBytes,
 				etag: 'remote-etag',
 				fingerprint: remoteFp,
 			}),
-			uploadFile: jest.fn(),
-			copyObject: jest.fn(),
-			deleteFile: jest.fn(),
+			uploadFile: vi.fn(),
+			copyObject: vi.fn(),
+			deleteFile: vi.fn(),
 		} as unknown as S3Provider;
 
 		// Run 1: seed journal as if the app was killed right after persisting

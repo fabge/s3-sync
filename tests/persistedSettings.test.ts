@@ -1,3 +1,4 @@
+import { describe, expect, it } from 'vitest';
 import { parsePersistedSettings } from '../src/persistedSettings';
 import { DEFAULT_SETTINGS } from '../src/types';
 

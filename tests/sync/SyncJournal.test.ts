@@ -1,3 +1,4 @@
+import { describe, expect, it, vi } from 'vitest';
 import { SyncJournal } from '../../src/sync/SyncJournal';
 import type { ConflictRecord, SyncStateRecord } from '../../src/types';
 import { createFakeVault } from '../helpers/vaultPort';
@@ -109,7 +110,7 @@ describe('SyncJournal', () => {
 	});
 
 	it('enters recoverable corruption state on truncated or empty journal.json without throwing in initialize', async () => {
-		const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+		const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 		const vault = createFakeVault(new Map());
 		vault.pluginFiles.set('journal.json', '{truncated');
 
@@ -126,7 +127,7 @@ describe('SyncJournal', () => {
 
 	it('coalesces writes inside withBatch into a single disk write', async () => {
 		const vault = createFakeVault(new Map());
-		const writeSpy = jest.spyOn(vault, 'writePluginFile');
+		const writeSpy = vi.spyOn(vault, 'writePluginFile');
 		const journal = new SyncJournal(vault);
 		await journal.initialize();
 
@@ -142,7 +143,7 @@ describe('SyncJournal', () => {
 
 	it('flushes setConflict immediately even inside withBatch', async () => {
 		const vault = createFakeVault(new Map());
-		const writeSpy = jest.spyOn(vault, 'writePluginFile');
+		const writeSpy = vi.spyOn(vault, 'writePluginFile');
 		const journal = new SyncJournal(vault);
 		await journal.initialize();
 

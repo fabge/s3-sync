@@ -1,3 +1,4 @@
+import { describe, expect, it } from 'vitest';
 import { normalizeEntityTag } from '../../src/utils/etags';
 
 describe('normalizeEntityTag', () => {

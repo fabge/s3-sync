@@ -1,3 +1,4 @@
+import { describe, expect, it, vi } from 'vitest';
 import { App } from 'obsidian';
 import { SyncConflictModal } from '../../src/sync/SyncConflictModal';
 import { ConflictRecord } from '../../src/types';
@@ -43,8 +44,8 @@ const conflicts: ConflictRecord[] = [
 /** Opens the modal, keeps the first file's local version, and returns the texts then shown. */
 async function textsAfterResolvingFirst(remaining: ConflictRecord[]): Promise<string[]> {
 	const contentEl = new FakeElement();
-	const onResolveOne = jest.fn().mockResolvedValue(remaining);
-	const modal = new SyncConflictModal(new App(), jest.fn(), onResolveOne, jest.fn());
+	const onResolveOne = vi.fn().mockResolvedValue(remaining);
+	const modal = new SyncConflictModal(new App(), vi.fn(), onResolveOne, vi.fn());
 	Object.assign(modal, { contentEl });
 	modal.openFor(conflicts);
 

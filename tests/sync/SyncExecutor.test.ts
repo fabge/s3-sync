@@ -1,10 +1,11 @@
-jest.mock('../../src/utils/fingerprint', () => ({
-	fingerprint: jest.fn(),
+import { beforeEach, describe, expect, it, test, vi, type Mock } from 'vitest';
+vi.mock('../../src/utils/fingerprint', () => ({
+	fingerprint: vi.fn(),
 }));
 
-jest.mock('../../src/utils/vaultFiles', () => ({
-	readVaultFile: jest.fn(),
-	toArrayBuffer: jest.fn(),
+vi.mock('../../src/utils/vaultFiles', () => ({
+	readVaultFile: vi.fn(),
+	toArrayBuffer: vi.fn(),
 }));
 
 import { App, FileStats, TFile, TFolder, Vault } from 'obsidian';
@@ -57,16 +58,16 @@ class TestTFolder extends TFolder {
 }
 
 interface VaultWithMocks {
-	getAbstractFileByPath: jest.Mock<TFile | TFolder | null, [string]>;
-	readBinary: jest.Mock<Promise<ArrayBuffer>, [TFile]>;
-	rename: jest.Mock<Promise<void>, [TFile, string]>;
-	createFolder: jest.Mock<Promise<TFolder>, [string]>;
-	createBinary: jest.Mock<Promise<TFile>, [string, ArrayBuffer]>;
-	modifyBinary: jest.Mock<Promise<void>, [TFile, ArrayBuffer]>;
+	getAbstractFileByPath: Mock<(...args: [string]) => TFile | TFolder | null>;
+	readBinary: Mock<(...args: [TFile]) => Promise<ArrayBuffer>>;
+	rename: Mock<(...args: [TFile, string]) => Promise<void>>;
+	createFolder: Mock<(...args: [string]) => Promise<TFolder>>;
+	createBinary: Mock<(...args: [string, ArrayBuffer]) => Promise<TFile>>;
+	modifyBinary: Mock<(...args: [TFile, ArrayBuffer]) => Promise<void>>;
 }
 
 interface FileManagerWithMocks {
-	trashFile: jest.Mock<Promise<void>, [TFile]>;
+	trashFile: Mock<(...args: [TFile]) => Promise<void>>;
 }
 
 interface AppWithMocks {
@@ -75,21 +76,21 @@ interface AppWithMocks {
 }
 
 interface MockS3Provider {
-	headObject: jest.Mock<Promise<S3HeadResult | null | undefined>, [string]>;
-	uploadFile: jest.Mock<Promise<string>, [string, Uint8Array, Record<string, unknown>]>;
-	copyObject: jest.Mock<Promise<string>, [string, string, Record<string, unknown>?]>;
-	downloadFileWithMetadata: jest.Mock<Promise<S3DownloadResult | null>, [string]>;
-	testConnection: jest.Mock<Promise<string>, []>;
-	deleteFile: jest.Mock<Promise<void>, [string, string?]>;
+	headObject: Mock<(...args: [string]) => Promise<S3HeadResult | null | undefined>>;
+	uploadFile: Mock<(...args: [string, Uint8Array, Record<string, unknown>]) => Promise<string>>;
+	copyObject: Mock<(...args: [string, string, Record<string, unknown>?]) => Promise<string>>;
+	downloadFileWithMetadata: Mock<(...args: [string]) => Promise<S3DownloadResult | null>>;
+	testConnection: Mock<() => Promise<string>>;
+	deleteFile: Mock<(...args: [string, string?]) => Promise<void>>;
 }
 
 interface MockJournal {
-	setStateRecord: jest.Mock<Promise<void>, [SyncStateRecord]>;
-	deleteStateRecord: jest.Mock<Promise<void>, [string]>;
-	setConflict: jest.Mock<Promise<void>, [ConflictRecord]>;
-	deleteConflict: jest.Mock<Promise<void>, [string]>;
-	getAllConflicts: jest.Mock<Promise<ConflictRecord[]>, []>;
-	withBatch: jest.Mock<Promise<unknown>, [() => Promise<unknown>]>;
+	setStateRecord: Mock<(...args: [SyncStateRecord]) => Promise<void>>;
+	deleteStateRecord: Mock<(...args: [string]) => Promise<void>>;
+	setConflict: Mock<(...args: [ConflictRecord]) => Promise<void>>;
+	deleteConflict: Mock<(...args: [string]) => Promise<void>>;
+	getAllConflicts: Mock<() => Promise<ConflictRecord[]>>;
+	withBatch: Mock<(...args: [() => Promise<unknown>]) => Promise<unknown>>;
 }
 
 interface ExecutorInternals {
@@ -126,9 +127,9 @@ interface Deferred<T> {
 	reject: (reason?: unknown) => void;
 }
 
-const mockedReadVaultFile = jest.mocked(readVaultFile);
-const mockedToArrayBuffer = jest.mocked(toArrayBuffer);
-const mockedFingerprint = jest.mocked(fingerprint);
+const mockedReadVaultFile = vi.mocked(readVaultFile);
+const mockedToArrayBuffer = vi.mocked(toArrayBuffer);
+const mockedFingerprint = vi.mocked(fingerprint);
 
 function createDeferred<T>(): Deferred<T> {
 	let resolve!: (value: T | PromiseLike<T>) => void;
@@ -196,28 +197,28 @@ function createHeadResult(overrides: Partial<S3HeadResult> = {}): S3HeadResult {
 function createExecutorContext(): ExecutorContext {
 	const vaultEntries = new Map<string, TFile | TFolder>();
 	const vault = new Vault() as unknown as VaultWithMocks;
-	vault.getAbstractFileByPath = jest.fn((path: string) => vaultEntries.get(path) ?? null);
-	vault.readBinary = jest.fn((_file: TFile) => Promise.resolve(new ArrayBuffer(0)));
-	vault.createBinary = jest.fn(async (path: string, data: ArrayBuffer) => {
+	vault.getAbstractFileByPath = vi.fn((path: string) => vaultEntries.get(path) ?? null);
+	vault.readBinary = vi.fn((_file: TFile) => Promise.resolve(new ArrayBuffer(0)));
+	vault.createBinary = vi.fn(async (path: string, data: ArrayBuffer) => {
 		const content = new Uint8Array(data);
 		const file = new TestTFile(path, content, { size: content.byteLength });
 		vaultEntries.set(path, file);
 		return file;
 	});
-	vault.modifyBinary = jest.fn(async (file: TFile, data: ArrayBuffer) => {
+	vault.modifyBinary = vi.fn(async (file: TFile, data: ArrayBuffer) => {
 		const mutableFile = file as TestTFile;
 		const content = new Uint8Array(data);
 		mutableFile.content = content;
 		mutableFile.stat = { ...mutableFile.stat, size: content.byteLength };
 	});
-	vault.rename = jest.fn(async (file: TFile, newPath: string) => {
+	vault.rename = vi.fn(async (file: TFile, newPath: string) => {
 		vaultEntries.delete(file.path);
 		const mutableFile = file as TestTFile;
 		mutableFile.path = newPath;
 		mutableFile.name = newPath.split('/').pop() ?? newPath;
 		vaultEntries.set(newPath, mutableFile);
 	});
-	vault.createFolder = jest.fn(async (path: string) => {
+	vault.createFolder = vi.fn(async (path: string) => {
 		const folder = new TestTFolder(path);
 		vaultEntries.set(path, folder);
 		return folder;
@@ -226,27 +227,27 @@ function createExecutorContext(): ExecutorContext {
 	const app = new App() as unknown as AppWithMocks;
 	app.vault = vault;
 	app.fileManager = {
-		trashFile: jest.fn(async (file: TFile) => {
+		trashFile: vi.fn(async (file: TFile) => {
 			vaultEntries.delete(file.path);
 		}),
 	};
 
 	const s3Provider: MockS3Provider = {
-		headObject: jest.fn(),
-		uploadFile: jest.fn(),
-		copyObject: jest.fn(),
-		downloadFileWithMetadata: jest.fn(),
-		deleteFile: jest.fn(),
-		testConnection: jest.fn().mockResolvedValue('ok'),
+		headObject: vi.fn(),
+		uploadFile: vi.fn(),
+		copyObject: vi.fn(),
+		downloadFileWithMetadata: vi.fn(),
+		deleteFile: vi.fn(),
+		testConnection: vi.fn().mockResolvedValue('ok'),
 	};
 
 	const journal: MockJournal = {
-		setStateRecord: jest.fn().mockResolvedValue(undefined),
-		deleteStateRecord: jest.fn().mockResolvedValue(undefined),
-		setConflict: jest.fn().mockResolvedValue(undefined),
-		deleteConflict: jest.fn().mockResolvedValue(undefined),
-		getAllConflicts: jest.fn().mockResolvedValue([]),
-		withBatch: jest.fn((op: () => Promise<unknown>) => op()),
+		setStateRecord: vi.fn().mockResolvedValue(undefined),
+		deleteStateRecord: vi.fn().mockResolvedValue(undefined),
+		setConflict: vi.fn().mockResolvedValue(undefined),
+		deleteConflict: vi.fn().mockResolvedValue(undefined),
+		getAllConflicts: vi.fn().mockResolvedValue([]),
+		withBatch: vi.fn((op: () => Promise<unknown>) => op()),
 	};
 
 	// The executor now depends on the structural vault port rather than App,
@@ -302,7 +303,7 @@ function createExecutorContext(): ExecutorContext {
 
 describe('SyncExecutor', () => {
 	beforeEach(() => {
-		jest.clearAllMocks();
+		vi.clearAllMocks();
 		mockedReadVaultFile.mockResolvedValue(encode('vault-content'));
 		mockedFingerprint.mockResolvedValue('fingerprint-1');
 		mockedToArrayBuffer.mockImplementation((content: Uint8Array) => content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength));
@@ -326,7 +327,7 @@ describe('SyncExecutor', () => {
 		it('reports progress before execution and after each completed item', async () => {
 			const { executor, internals } = createExecutorContext();
 			const progress: SyncProgress[] = [];
-			jest.spyOn(internals, 'executeItem').mockResolvedValue(undefined);
+			vi.spyOn(internals, 'executeItem').mockResolvedValue(undefined);
 
 			await executor.execute(
 				[
@@ -345,8 +346,8 @@ describe('SyncExecutor', () => {
 
 		it('keeps executing when the progress callback throws', async () => {
 			const { executor, internals } = createExecutorContext();
-			const executeItem = jest.spyOn(internals, 'executeItem').mockResolvedValue(undefined);
-			jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			const executeItem = vi.spyOn(internals, 'executeItem').mockResolvedValue(undefined);
+			vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
 			const result = await executor.execute(
 				[
@@ -364,13 +365,13 @@ describe('SyncExecutor', () => {
 
 		it('dispatches multiple items and increments file counters correctly', async () => {
 			const { executor, internals, journal } = createExecutorContext();
-			jest.spyOn(internals, 'executeAdopt').mockResolvedValue(undefined);
-			jest.spyOn(internals, 'executeUpload').mockResolvedValue(undefined);
-			jest.spyOn(internals, 'executeDownload').mockResolvedValue(undefined);
-			jest.spyOn(internals, 'executeDeleteLocal').mockResolvedValue(undefined);
-			jest.spyOn(internals, 'executeDeleteRemote').mockResolvedValue(undefined);
-			jest.spyOn(internals, 'executeConflict').mockResolvedValue(undefined);
-			jest.spyOn(internals, 'executeForget').mockResolvedValue(undefined);
+			vi.spyOn(internals, 'executeAdopt').mockResolvedValue(undefined);
+			vi.spyOn(internals, 'executeUpload').mockResolvedValue(undefined);
+			vi.spyOn(internals, 'executeDownload').mockResolvedValue(undefined);
+			vi.spyOn(internals, 'executeDeleteLocal').mockResolvedValue(undefined);
+			vi.spyOn(internals, 'executeDeleteRemote').mockResolvedValue(undefined);
+			vi.spyOn(internals, 'executeConflict').mockResolvedValue(undefined);
+			vi.spyOn(internals, 'executeForget').mockResolvedValue(undefined);
 			journal.getAllConflicts.mockResolvedValue([createConflictRecord('from-journal.md')]);
 
 			const result = await executor.execute([
@@ -397,7 +398,7 @@ describe('SyncExecutor', () => {
 			let active = 0;
 			let maxActive = 0;
 
-			jest.spyOn(internals, 'executeItem').mockImplementation(async () => {
+			vi.spyOn(internals, 'executeItem').mockImplementation(async () => {
 				active++;
 				maxActive = Math.max(maxActive, active);
 				const deferred = createDeferred<void>();
@@ -427,8 +428,8 @@ describe('SyncExecutor', () => {
 
 		it('keeps going past failing files while S3 is reachable', async () => {
 			const { executor, internals, s3Provider } = createExecutorContext();
-			jest.spyOn(console, 'error').mockImplementation(() => undefined);
-			jest.spyOn(internals, 'executeItem').mockImplementation(async (item) => {
+			vi.spyOn(console, 'error').mockImplementation(() => undefined);
+			vi.spyOn(internals, 'executeItem').mockImplementation(async (item) => {
 				if (item.path.startsWith('bad')) throw new Error('broken file');
 			});
 			const bad = Array.from({ length: 6 }, (_, i) => createPlanItem('download', { path: `bad-${i}.md` }));
@@ -443,35 +444,35 @@ describe('SyncExecutor', () => {
 
 		it('stops and reports the unattempted changes when S3 is unreachable', async () => {
 			const { executor, internals, s3Provider } = createExecutorContext();
-			jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			vi.spyOn(console, 'error').mockImplementation(() => undefined);
 			s3Provider.testConnection.mockRejectedValue(new Error('offline'));
-			jest.spyOn(internals, 'executeItem').mockRejectedValue(new Error('network down'));
+			vi.spyOn(internals, 'executeItem').mockRejectedValue(new Error('network down'));
 
 			const result = await executor.execute(
 				Array.from({ length: 40 }, (_, i) => createPlanItem('upload', { path: `file-${i}.md` })),
 			);
 
-			const attempted = jest.mocked(internals.executeItem).mock.calls.length;
+			const attempted = vi.mocked(internals.executeItem).mock.calls.length;
 			expect(attempted).toBeLessThan(10);
 			expect(result.errors[result.errors.length - 1]?.message).toContain(`${40 - attempted} change(s) were not attempted`);
 		});
 
 		it('gives up after a long run of failures even when S3 is reachable', async () => {
 			const { executor, internals } = createExecutorContext();
-			jest.spyOn(console, 'error').mockImplementation(() => undefined);
-			jest.spyOn(internals, 'executeItem').mockRejectedValue(new Error('disk full'));
+			vi.spyOn(console, 'error').mockImplementation(() => undefined);
+			vi.spyOn(internals, 'executeItem').mockRejectedValue(new Error('disk full'));
 
 			await executor.execute(
 				Array.from({ length: 200 }, (_, i) => createPlanItem('download', { path: `file-${i}.md` })),
 			);
 
-			expect(jest.mocked(internals.executeItem).mock.calls.length).toBeLessThan(60);
+			expect(vi.mocked(internals.executeItem).mock.calls.length).toBeLessThan(60);
 		});
 
 		it('captures item failures as SyncError objects and marks success only when there are no errors', async () => {
 			const { executor, internals } = createExecutorContext();
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-			jest.spyOn(internals, 'executeItem')
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+			vi.spyOn(internals, 'executeItem')
 				.mockRejectedValueOnce(new Error('boom'))
 				.mockRejectedValueOnce('bad payload');
 
@@ -491,7 +492,7 @@ describe('SyncExecutor', () => {
 
 		it('replaces in-memory conflict paths with journal conflicts at the end', async () => {
 			const { executor, internals, journal } = createExecutorContext();
-			jest.spyOn(internals, 'executeConflict').mockResolvedValue(undefined);
+			vi.spyOn(internals, 'executeConflict').mockResolvedValue(undefined);
 			journal.getAllConflicts.mockResolvedValue([
 				createConflictRecord('journal-a.md'),
 				createConflictRecord('journal-b.md'),
@@ -529,7 +530,7 @@ describe('SyncExecutor', () => {
 			const item = createPlanItem(action, { path: `${action}.md` });
 
 			if (method) {
-				const spy = jest.spyOn(internals, method).mockResolvedValue(undefined);
+				const spy = vi.spyOn(internals, method).mockResolvedValue(undefined);
 				await internals.executeItem(item, result);
 
 				expect(spy).toHaveBeenCalledWith(item);
@@ -548,7 +549,7 @@ describe('SyncExecutor', () => {
 			const { internals } = createExecutorContext();
 			const result = createResult();
 			const item = createPlanItem('conflict', { path: 'conflict.md', conflictMode: 'both' });
-			const conflictSpy = jest.spyOn(internals, 'executeConflict').mockResolvedValue(undefined);
+			const conflictSpy = vi.spyOn(internals, 'executeConflict').mockResolvedValue(undefined);
 
 			await internals.executeItem(item, result);
 
@@ -733,7 +734,7 @@ describe('SyncExecutor', () => {
 		it('downloads content, writes the raw bytes locally, and records new state', async () => {
 			const { internals, addFile, s3Provider, journal, app } = createExecutorContext();
 			const localFile = addFile('notes/test.md', 'hello world', { mtime: 654, size: 11 });
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(localFile);
+			const writeSpy = vi.spyOn(internals, 'writeLocalFile').mockResolvedValue(localFile);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: encode('hello world') }));
 			app.vault.getAbstractFileByPath.mockReturnValue(localFile);
 
@@ -759,7 +760,7 @@ describe('SyncExecutor', () => {
 			const { internals, addFile, s3Provider, app } = createExecutorContext();
 			const plaintext = new Uint8Array([7, 8, 9]);
 			const localFile = addFile('notes/test.png', plaintext, { mtime: 777, size: 3 });
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(localFile);
+			const writeSpy = vi.spyOn(internals, 'writeLocalFile').mockResolvedValue(localFile);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: plaintext }));
 			app.vault.getAbstractFileByPath.mockReturnValue(localFile);
 
@@ -783,7 +784,7 @@ describe('SyncExecutor', () => {
 		it('does not overwrite a local file that changed after planning', async () => {
 			const { internals, addFile, s3Provider, app } = createExecutorContext();
 			const changedFile = addFile('notes/test.md', 'changed', { mtime: 999, size: 7 });
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(changedFile);
+			const writeSpy = vi.spyOn(internals, 'writeLocalFile').mockResolvedValue(changedFile);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult());
 			app.vault.getAbstractFileByPath.mockReturnValue(changedFile);
 
@@ -797,7 +798,7 @@ describe('SyncExecutor', () => {
 		it('does not overwrite a file that appeared after planning', async () => {
 			const { internals, addFile, s3Provider, app } = createExecutorContext();
 			const newFile = addFile('notes/test.md', 'new local');
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(newFile);
+			const writeSpy = vi.spyOn(internals, 'writeLocalFile').mockResolvedValue(newFile);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult());
 			app.vault.getAbstractFileByPath.mockReturnValue(newFile);
 
@@ -815,20 +816,20 @@ describe('SyncExecutor', () => {
 			const index = new Map<string, VaultEntry>();
 			const vault = createFakeVault(index);
 			const s3Provider: MockS3Provider = {
-				headObject: jest.fn(),
-				uploadFile: jest.fn(),
-				copyObject: jest.fn(),
-				downloadFileWithMetadata: jest.fn(),
-				deleteFile: jest.fn(),
-				testConnection: jest.fn(),
+				headObject: vi.fn(),
+				uploadFile: vi.fn(),
+				copyObject: vi.fn(),
+				downloadFileWithMetadata: vi.fn(),
+				deleteFile: vi.fn(),
+				testConnection: vi.fn(),
 			};
 			const journal: MockJournal = {
-				setStateRecord: jest.fn().mockResolvedValue(undefined),
-				deleteStateRecord: jest.fn().mockResolvedValue(undefined),
-				setConflict: jest.fn().mockResolvedValue(undefined),
-				deleteConflict: jest.fn().mockResolvedValue(undefined),
-				getAllConflicts: jest.fn().mockResolvedValue([]),
-				withBatch: jest.fn((op: () => Promise<unknown>) => op()),
+				setStateRecord: vi.fn().mockResolvedValue(undefined),
+				deleteStateRecord: vi.fn().mockResolvedValue(undefined),
+				setConflict: vi.fn().mockResolvedValue(undefined),
+				deleteConflict: vi.fn().mockResolvedValue(undefined),
+				getAllConflicts: vi.fn().mockResolvedValue([]),
+				withBatch: vi.fn((op: () => Promise<unknown>) => op()),
 			};
 			const executor = new SyncExecutor(vault, s3Provider as never, journal as never);
 			return {
@@ -980,7 +981,7 @@ describe('SyncExecutor', () => {
 		it('keeps local file in place and writes REMOTE_ artifact for both conflicts', async () => {
 			const { internals, addFile, s3Provider, journal } = createExecutorContext();
 			const file = addFile('notes/test.md', 'local body');
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue(file);
+			const writeSpy = vi.spyOn(internals, 'writeLocalFile').mockResolvedValue(file);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: encode('remote body') }));
 
 			await internals.executeConflict(createPlanItem('conflict', {
@@ -1073,7 +1074,7 @@ describe('SyncExecutor', () => {
 
 		it('creates only a REMOTE_ artifact for remote-only conflicts', async () => {
 			const { internals, app, s3Provider, journal } = createExecutorContext();
-			const writeSpy = jest.spyOn(internals, 'writeLocalFile').mockResolvedValue({ path: 'images/REMOTE_test.png', stat: { mtime: 1, size: 3 } });
+			const writeSpy = vi.spyOn(internals, 'writeLocalFile').mockResolvedValue({ path: 'images/REMOTE_test.png', stat: { mtime: 1, size: 3 } });
 			app.vault.getAbstractFileByPath.mockReturnValue(null);
 			s3Provider.downloadFileWithMetadata.mockResolvedValue(createDownloadResult({ content: new Uint8Array([7, 8, 9]) }));
 
@@ -1120,7 +1121,7 @@ describe('SyncExecutor', () => {
 
 		it('creates a new file after ensuring parent folders', async () => {
 			const { internals, app } = createExecutorContext();
-			const ensureSpy = jest.spyOn(internals, 'ensureParentFolders').mockResolvedValue(undefined);
+			const ensureSpy = vi.spyOn(internals, 'ensureParentFolders').mockResolvedValue(undefined);
 			const buffer = new ArrayBuffer(2);
 			app.vault.getAbstractFileByPath.mockReturnValue(null);
 			mockedToArrayBuffer.mockReturnValue(buffer);
@@ -1180,7 +1181,7 @@ describe('SyncExecutor', () => {
 	describe('toSyncError', () => {
 		it('converts Error objects into recoverable SyncError values', () => {
 			const { internals } = createExecutorContext();
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
 			const error = internals.toSyncError('notes/test.md', 'upload', new Error('broken'));
 
@@ -1197,7 +1198,7 @@ describe('SyncExecutor', () => {
 
 		it('uses a generic message for non-Error throwables', () => {
 			const { internals } = createExecutorContext();
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
 			const error = internals.toSyncError('notes/test.md', 'download', 'unexpected');
 

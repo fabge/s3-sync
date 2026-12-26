@@ -1,3 +1,4 @@
+import { describe, expect, it } from 'vitest';
 import { hiddenRoots, isNeverSyncable, validateHiddenPatterns } from '../../src/vault/hiddenPaths';
 
 describe('validateHiddenPatterns', () => {

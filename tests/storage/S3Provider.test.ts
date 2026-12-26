@@ -1,3 +1,4 @@
+import { describe, expect, it, test, vi } from 'vitest';
 import { HttpRequestParams, HttpResponse, S3Provider } from '../../src/storage/S3Provider';
 import { DEFAULT_SETTINGS, S3SyncSettings } from '../../src/types';
 
@@ -27,7 +28,7 @@ function makeResponse(
 
 describe('S3Provider', () => {
 	it('quotes If-Match ETags and passes metadata for conditional uploads', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { headers: { ETag: '"returned-etag"' } }));
 		const provider = new S3Provider(createSettings(), { requestFn });
 
@@ -48,7 +49,7 @@ describe('S3Provider', () => {
 	});
 
 	it('preserves already quoted conditional ETags and normalizes weak ETags', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { headers: { etag: 'W/"returned-etag"' } }));
 		const provider = new S3Provider(createSettings(), { requestFn });
 
@@ -74,7 +75,7 @@ describe('S3Provider', () => {
 				<Contents><Key>notes/c.md</Key><Size>0</Size><ETag>"etag2"</ETag></Contents>
 			</ListBucketResult>`;
 
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValueOnce(makeResponse(200, { text: page1 }))
 			.mockResolvedValueOnce(makeResponse(200, { text: page2 }));
 		const provider = new S3Provider(createSettings(), { requestFn });
@@ -90,7 +91,7 @@ describe('S3Provider', () => {
 	});
 
 	it('passes If-Match for conditional deletes', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(204));
 		const provider = new S3Provider(createSettings(), { requestFn });
 
@@ -102,7 +103,7 @@ describe('S3Provider', () => {
 	});
 
 	it('returns null on 404 for headObject and downloadFileWithMetadata', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(404, { text: '<Error><Code>NoSuchKey</Code><Message>Missing</Message></Error>' }));
 		const provider = new S3Provider(createSettings(), { requestFn });
 
@@ -111,7 +112,7 @@ describe('S3Provider', () => {
 	});
 
 	it('uses path-style URLs for dotted bucket names', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200));
 		const provider = new S3Provider(createSettings({ bucket: 'my.dotted.bucket' }), { requestFn });
 
@@ -121,7 +122,7 @@ describe('S3Provider', () => {
 	});
 
 	it('retries transient 503 responses and succeeds', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValueOnce(makeResponse(503, { text: '<Error><Code>SlowDown</Code></Error>' }))
 			.mockResolvedValueOnce(makeResponse(200));
 		const provider = new S3Provider(createSettings(), { requestFn, retryBaseDelayMs: 1 });
@@ -131,7 +132,7 @@ describe('S3Provider', () => {
 	});
 
 	it('times out stalled requests instead of hanging forever', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockImplementation(() => new Promise(() => undefined));
 		const provider = new S3Provider(createSettings(), { requestFn, timeoutMs: 25, retryBaseDelayMs: 1 });
 
@@ -139,7 +140,7 @@ describe('S3Provider', () => {
 	});
 
 	it('does not retry timed-out PUT uploads', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockImplementation(() => new Promise(() => undefined));
 		const provider = new S3Provider(createSettings(), { requestFn, transferTimeoutMs: 25, retryBaseDelayMs: 1 });
 
@@ -152,7 +153,7 @@ describe('S3Provider', () => {
 		['missing IsTruncated', '<ListBucketResult><Contents><Key>a.md</Key></Contents></ListBucketResult>'],
 		['truncated without token', '<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.md</Key></Contents></ListBucketResult>'],
 	])('rejects incomplete ListObjectsV2 XML (%s)', async (_label, xml) => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { text: xml }));
 		const provider = new S3Provider(createSettings(), { requestFn });
 
@@ -160,7 +161,7 @@ describe('S3Provider', () => {
 	});
 
 	it('rejects invalid bucket and region hostname components', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>();
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>();
 		const badRegion = new S3Provider(createSettings({ region: 'eu-central-1.evil.com/#' }), { requestFn });
 		const badBucket = new S3Provider(createSettings({ bucket: 'bucket@evil.com' }), { requestFn });
 
@@ -170,7 +171,7 @@ describe('S3Provider', () => {
 	});
 
 	it('uses amazonaws.com.cn for China regions', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200));
 		const provider = new S3Provider(createSettings({ region: 'cn-north-1' }), { requestFn });
 
@@ -181,7 +182,7 @@ describe('S3Provider', () => {
 
 	it('scopes listObjects and object operations to the configured prefix', async () => {
 		const listXml = '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>notes/a.md</Key><Size>1</Size><ETag>"e1"</ETag></Contents></ListBucketResult>';
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValueOnce(makeResponse(200, { text: listXml }))
 			.mockResolvedValueOnce(makeResponse(200, { headers: { ETag: '"e2"' } }));
 		const provider = new S3Provider(createSettings({ prefix: '/notes/' }), { requestFn });
@@ -195,7 +196,7 @@ describe('S3Provider', () => {
 
 	it('copies objects server-side with conditional headers and metadata', async () => {
 		const copyXml = '<CopyObjectResult><ETag>"copied-etag"</ETag></CopyObjectResult>';
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { text: copyXml }));
 		const provider = new S3Provider(createSettings({ prefix: 'vault' }), { requestFn });
 
@@ -218,7 +219,7 @@ describe('S3Provider', () => {
 
 	it('rejects S3 CopyObject 200 OK responses containing an XML Error body', async () => {
 		const errorXml = '<?xml version="1.0"?><Error><Code>InternalError</Code><Message>Copy failed</Message></Error>';
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { text: errorXml }));
 		const provider = new S3Provider(createSettings(), { requestFn });
 
@@ -226,7 +227,7 @@ describe('S3Provider', () => {
 	});
 
 	it('rejects malformed CopyObject responses missing CopyObjectResult or ETag', async () => {
-		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValueOnce(makeResponse(200, { text: '<CopyObjectResult></CopyObjectResult>' }))
 			.mockResolvedValueOnce(makeResponse(200, { text: '' }));
 		const provider = new S3Provider(createSettings(), { requestFn });

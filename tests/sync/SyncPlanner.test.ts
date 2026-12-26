@@ -1,3 +1,4 @@
+import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { App, TFile, Vault } from 'obsidian';
 import { VaultEntry, VaultFile, VaultLike } from '../../src/types';
 import { SyncPlanner } from '../../src/sync/SyncPlanner';
@@ -19,16 +20,16 @@ import { S3Provider } from '../../src/storage/S3Provider';
 import { SyncJournal } from '../../src/sync/SyncJournal';
 import { fingerprint } from '../../src/utils/fingerprint';
 
-jest.mock('../../src/utils/fingerprint', () => ({
-	fingerprint: jest.fn(),
+vi.mock('../../src/utils/fingerprint', () => ({
+	fingerprint: vi.fn(),
 }));
 
-jest.mock('../../src/sync/SyncDecisionTable', () => ({
-	decide: jest.fn(),
+vi.mock('../../src/sync/SyncDecisionTable', () => ({
+	decide: vi.fn(),
 }));
 
-jest.mock('../../src/utils/vaultFiles', () => ({
-	readVaultFile: jest.fn(),
+vi.mock('../../src/utils/vaultFiles', () => ({
+	readVaultFile: vi.fn(),
 }));
 
 interface LocalSnapshotLike {
@@ -63,14 +64,14 @@ interface SyncPlannerPrivate {
 }
 
 interface MockS3Provider {
-	listObjects: jest.Mock<Promise<S3ObjectInfo[]>, []>;
-	headObject: jest.Mock<Promise<S3HeadResult | null>, [string]>;
-	downloadFileWithMetadata: jest.Mock<Promise<S3DownloadResult | null>, [string]>;
+	listObjects: Mock<() => Promise<S3ObjectInfo[]>>;
+	headObject: Mock<(...args: [string]) => Promise<S3HeadResult | null>>;
+	downloadFileWithMetadata: Mock<(...args: [string]) => Promise<S3DownloadResult | null>>;
 }
 
 interface MockSyncJournal {
-	getAllStateRecords: jest.Mock<Promise<SyncStateRecord[]>, []>;
-	getAllConflicts: jest.Mock<Promise<ConflictRecord[]>, []>;
+	getAllStateRecords: Mock<() => Promise<SyncStateRecord[]>>;
+	getAllConflicts: Mock<() => Promise<ConflictRecord[]>>;
 }
 
 interface VaultWithAddFile extends Vault {
@@ -146,9 +147,9 @@ describe('SyncPlanner', () => {
 	let journal: MockSyncJournal;
 	let planner: SyncPlanner;
 
-	const mockedDecide = jest.mocked(decide);
-	const mockedReadVaultFile = jest.mocked(readVaultFile);
-	const mockedFingerprint = jest.mocked(fingerprint);
+	const mockedDecide = vi.mocked(decide);
+	const mockedReadVaultFile = vi.mocked(readVaultFile);
+	const mockedFingerprint = vi.mocked(fingerprint);
 
 	function createPlanner(overrides: Partial<S3SyncSettings> = {}): SyncPlanner {
 		settings = createSettings(overrides);
@@ -169,7 +170,7 @@ describe('SyncPlanner', () => {
 	}
 
 	beforeEach(() => {
-		jest.clearAllMocks();
+		vi.clearAllMocks();
 
 		app = new App();
 		vault = new Vault() as VaultWithAddFile;
@@ -195,14 +196,14 @@ describe('SyncPlanner', () => {
 		};
 
 		s3Provider = {
-			listObjects: jest.fn(),
-			headObject: jest.fn(),
-			downloadFileWithMetadata: jest.fn(),
+			listObjects: vi.fn(),
+			headObject: vi.fn(),
+			downloadFileWithMetadata: vi.fn(),
 		};
 
 		journal = {
-			getAllStateRecords: jest.fn(),
-			getAllConflicts: jest.fn(),
+			getAllStateRecords: vi.fn(),
+			getAllConflicts: vi.fn(),
 		};
 
 		s3Provider.listObjects.mockResolvedValue([]);
@@ -569,7 +570,7 @@ describe('SyncPlanner', () => {
 				mode: 'both',
 				remoteArtifactPath: '.claude/skills/REMOTE_SKILL.md',
 			}]);
-			vaultPort.getHiddenFiles = jest.fn(async (patterns: string[]) =>
+			vaultPort.getHiddenFiles = vi.fn(async (patterns: string[]) =>
 				patterns.includes('.claude/**')
 					? [{ path: '.claude/skills/REMOTE_SKILL.md', stat: { mtime: 1, size: 1 } }]
 					: []);

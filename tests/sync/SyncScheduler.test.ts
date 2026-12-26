@@ -1,3 +1,4 @@
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from 'vitest';
 import { SyncScheduler } from '../../src/sync/SyncScheduler';
 import { SyncEngine } from '../../src/sync/SyncEngine';
 import {
@@ -8,8 +9,8 @@ import {
 } from '../../src/types';
 
 interface MockSyncEngine {
-	isInProgress: jest.Mock<boolean, []>;
-	sync: jest.Mock<Promise<SyncResult>, [SyncProgressCallback?]>;
+	isInProgress: Mock<() => boolean>;
+	sync: Mock<(...args: [SyncProgressCallback?]) => Promise<SyncResult>>;
 }
 
 interface SchedulerContext {
@@ -43,8 +44,8 @@ function createSyncResult(overrides: Partial<SyncResult> = {}): SyncResult {
 function createSchedulerContext(overrides: Partial<S3SyncSettings> = {}): SchedulerContext {
 	const settings = createSettings(overrides);
 	const syncEngineMocks: MockSyncEngine = {
-		isInProgress: jest.fn().mockReturnValue(false),
-		sync: jest.fn().mockResolvedValue(createSyncResult()),
+		isInProgress: vi.fn().mockReturnValue(false),
+		sync: vi.fn().mockResolvedValue(createSyncResult()),
 	};
 	const syncEngine = syncEngineMocks as unknown as SyncEngine;
 	const scheduler = new SyncScheduler(syncEngine, settings);
@@ -58,21 +59,21 @@ function createSchedulerContext(overrides: Partial<S3SyncSettings> = {}): Schedu
 }
 
 describe('SyncScheduler', () => {
-	let setIntervalSpy: jest.SpiedFunction<typeof globalThis.setInterval>;
-	let clearIntervalSpy: jest.SpiedFunction<typeof globalThis.clearInterval>;
+	let setIntervalSpy: MockInstance<typeof globalThis.setInterval>;
+	let clearIntervalSpy: MockInstance<typeof globalThis.clearInterval>;
 
 	beforeEach(() => {
-		jest.useFakeTimers();
-		jest.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
-		jest.clearAllMocks();
-		setIntervalSpy = jest.spyOn(globalThis, 'setInterval');
-		clearIntervalSpy = jest.spyOn(globalThis, 'clearInterval');
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+		vi.clearAllMocks();
+		setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+		clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
 	});
 
 	afterEach(() => {
 		setIntervalSpy.mockRestore();
 		clearIntervalSpy.mockRestore();
-		jest.useRealTimers();
+		vi.useRealTimers();
 	});
 
 	describe('start and stop', () => {
@@ -131,11 +132,11 @@ describe('SyncScheduler', () => {
 	describe('scheduled ticks and trigger guards', () => {
 		it('triggers scheduled syncs with auto source on each timer tick', () => {
 			const { scheduler, settings } = createSchedulerContext();
-			const triggerSyncSpy = jest.spyOn(scheduler, 'triggerSync').mockResolvedValue(null);
+			const triggerSyncSpy = vi.spyOn(scheduler, 'triggerSync').mockResolvedValue(null);
 
 			scheduler.start();
-			jest.advanceTimersByTime(settings.syncIntervalMinutes * 60 * 1000);
-			jest.advanceTimersByTime(settings.syncIntervalMinutes * 60 * 1000);
+			vi.advanceTimersByTime(settings.syncIntervalMinutes * 60 * 1000);
+			vi.advanceTimersByTime(settings.syncIntervalMinutes * 60 * 1000);
 
 			expect(triggerSyncSpy).toHaveBeenCalledTimes(2);
 			expect(triggerSyncSpy).toHaveBeenNthCalledWith(1, 'auto');
@@ -157,7 +158,7 @@ describe('SyncScheduler', () => {
 		it('calls onSyncStart before syncing and onSyncComplete with source after a successful sync', async () => {
 			const { scheduler, syncEngineMocks } = createSchedulerContext();
 			const events: string[] = [];
-			const progressCallback: SyncProgressCallback = jest.fn();
+			const progressCallback: SyncProgressCallback = vi.fn();
 			const result = createSyncResult({ filesUploaded: 2 });
 			syncEngineMocks.sync.mockImplementation(async () => {
 				events.push('sync');
@@ -212,16 +213,16 @@ describe('SyncScheduler', () => {
 	describe('event-driven and foreground-resume triggers', () => {
 		it('debounces rapid local edits into a single auto-sync', () => {
 			const { scheduler } = createSchedulerContext();
-			const triggerSyncSpy = jest.spyOn(scheduler, 'triggerSync').mockResolvedValue(null);
+			const triggerSyncSpy = vi.spyOn(scheduler, 'triggerSync').mockResolvedValue(null);
 
 			scheduler.start();
 			scheduler.notifyLocalChange();
-			jest.advanceTimersByTime(5_000);
+			vi.advanceTimersByTime(5_000);
 			scheduler.notifyLocalChange();
-			jest.advanceTimersByTime(9_999);
+			vi.advanceTimersByTime(9_999);
 			expect(triggerSyncSpy).not.toHaveBeenCalled();
 
-			jest.advanceTimersByTime(1);
+			vi.advanceTimersByTime(1);
 			expect(triggerSyncSpy).toHaveBeenCalledTimes(1);
 			expect(triggerSyncSpy).toHaveBeenCalledWith('auto');
 		});
@@ -232,11 +233,11 @@ describe('SyncScheduler', () => {
 
 			scheduler.start();
 			scheduler.notifyLocalChange();
-			jest.advanceTimersByTime(10_000);
+			vi.advanceTimersByTime(10_000);
 			expect(syncEngineMocks.sync).not.toHaveBeenCalled();
 
 			syncEngineMocks.isInProgress.mockReturnValue(false);
-			jest.advanceTimersByTime(10_000);
+			vi.advanceTimersByTime(10_000);
 			expect(syncEngineMocks.sync).toHaveBeenCalledTimes(1);
 		});
 
@@ -256,7 +257,7 @@ describe('SyncScheduler', () => {
 			expect(syncEngineMocks.sync).toHaveBeenCalledTimes(1);
 
 			// After cooldown elapses, resume triggers again.
-			jest.advanceTimersByTime(30_000);
+			vi.advanceTimersByTime(30_000);
 			scheduler.notifyResume();
 			await Promise.resolve();
 			expect(syncEngineMocks.sync).toHaveBeenCalledTimes(2);

@@ -1,9 +1,10 @@
-jest.mock('../../src/sync/SyncPlanner', () => ({
-	SyncPlanner: jest.fn(),
+import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+vi.mock('../../src/sync/SyncPlanner', () => ({
+	SyncPlanner: vi.fn(),
 }));
 
-jest.mock('../../src/sync/SyncExecutor', () => ({
-	SyncExecutor: jest.fn(),
+vi.mock('../../src/sync/SyncExecutor', () => ({
+	SyncExecutor: vi.fn(),
 }));
 
 import { S3Provider } from '../../src/storage/S3Provider';
@@ -14,23 +15,23 @@ import { SyncPlan, SyncPlanner } from '../../src/sync/SyncPlanner';
 import { ConflictRecord, DEFAULT_SETTINGS, S3SyncSettings, SyncPlanItem, SyncResult, VaultFile, VaultLike } from '../../src/types';
 
 interface MockPlanner {
-	buildPlan: jest.Mock<Promise<SyncPlan>, []>;
+	buildPlan: Mock<() => Promise<SyncPlan>>;
 }
 
 interface MockExecutor {
-	execute: jest.Mock<Promise<SyncResult>, [SyncPlanItem[]]>;
+	execute: Mock<(...args: [SyncPlanItem[]]) => Promise<SyncResult>>;
 }
 
 interface MockJournal {
-	getMetadata: jest.Mock<Promise<string | number | boolean | undefined>, [string]>;
-	setMetadata: jest.Mock<Promise<void>, [string, string | number | boolean]>;
-	resetForDestination: jest.Mock<Promise<void>, [string]>;
-	getConflict: jest.Mock<Promise<ConflictRecord | undefined>, [string]>;
-	getAllConflicts: jest.Mock<Promise<ConflictRecord[]>, []>;
-	deleteConflict: jest.Mock<Promise<void>, [string]>;
-	setStateRecord: jest.Mock<Promise<void>, [unknown]>;
-	deleteStateRecord: jest.Mock<Promise<void>, [string]>;
-	withBatch: jest.Mock<Promise<unknown>, [() => Promise<unknown>]>;
+	getMetadata: Mock<(...args: [string]) => Promise<string | number | boolean | undefined>>;
+	setMetadata: Mock<(...args: [string, string | number | boolean]) => Promise<void>>;
+	resetForDestination: Mock<(...args: [string]) => Promise<void>>;
+	getConflict: Mock<(...args: [string]) => Promise<ConflictRecord | undefined>>;
+	getAllConflicts: Mock<() => Promise<ConflictRecord[]>>;
+	deleteConflict: Mock<(...args: [string]) => Promise<void>>;
+	setStateRecord: Mock<(...args: [unknown]) => Promise<void>>;
+	deleteStateRecord: Mock<(...args: [string]) => Promise<void>>;
+	withBatch: Mock<(...args: [() => Promise<unknown>]) => Promise<unknown>>;
 }
 
 interface MockS3Provider {
@@ -53,8 +54,8 @@ interface EngineContext {
 	engine: SyncEngine;
 }
 
-const mockedSyncPlanner = jest.mocked(SyncPlanner);
-const mockedSyncExecutor = jest.mocked(SyncExecutor);
+const mockedSyncPlanner = vi.mocked(SyncPlanner);
+const mockedSyncExecutor = vi.mocked(SyncExecutor);
 
 function createDeferred<T>(): Deferred<T> {
 	let resolve!: (value: T | PromiseLike<T>) => void;
@@ -109,14 +110,14 @@ function createEngineContext(overrides: Partial<S3SyncSettings> = {}): EngineCon
 	// of which are mocked here, so an empty port stub is enough.
 	const app = {
 		configDir: '.obsidian',
-		getAbstractFileByPath: jest.fn().mockResolvedValue(null),
-		trashFile: jest.fn().mockResolvedValue(undefined),
-		rename: jest.fn().mockResolvedValue(undefined),
+		getAbstractFileByPath: vi.fn().mockResolvedValue(null),
+		trashFile: vi.fn().mockResolvedValue(undefined),
+		rename: vi.fn().mockResolvedValue(undefined),
 	} as unknown as VaultLike;
 	const s3Provider: MockS3Provider = { kind: 's3-provider' };
 	const settings = createSettings(overrides);
 	const journal: MockJournal = {
-		getMetadata: jest.fn(async (key: string) => {
+		getMetadata: vi.fn(async (key: string) => {
 			if (key === 'destinationFingerprint') {
 				return JSON.stringify({ bucket: settings.bucket, region: settings.region, prefix: '' });
 			}
@@ -125,24 +126,24 @@ function createEngineContext(overrides: Partial<S3SyncSettings> = {}): EngineCon
 			}
 			return undefined;
 		}),
-		setMetadata: jest.fn().mockResolvedValue(undefined),
-		resetForDestination: jest.fn().mockResolvedValue(undefined),
-		getConflict: jest.fn().mockResolvedValue(undefined),
-		getAllConflicts: jest.fn().mockResolvedValue([]),
-		deleteConflict: jest.fn().mockResolvedValue(undefined),
-		setStateRecord: jest.fn().mockResolvedValue(undefined),
-		deleteStateRecord: jest.fn().mockResolvedValue(undefined),
-		withBatch: jest.fn((operation: () => Promise<unknown>) => operation()),
+		setMetadata: vi.fn().mockResolvedValue(undefined),
+		resetForDestination: vi.fn().mockResolvedValue(undefined),
+		getConflict: vi.fn().mockResolvedValue(undefined),
+		getAllConflicts: vi.fn().mockResolvedValue([]),
+		deleteConflict: vi.fn().mockResolvedValue(undefined),
+		setStateRecord: vi.fn().mockResolvedValue(undefined),
+		deleteStateRecord: vi.fn().mockResolvedValue(undefined),
+		withBatch: vi.fn((operation: () => Promise<unknown>) => operation()),
 	};
 	const planner: MockPlanner = {
-		buildPlan: jest.fn().mockResolvedValue(createPlan()),
+		buildPlan: vi.fn().mockResolvedValue(createPlan()),
 	};
 	const executor: MockExecutor = {
-		execute: jest.fn().mockResolvedValue(createSyncResult()),
+		execute: vi.fn().mockResolvedValue(createSyncResult()),
 	};
 
-	mockedSyncPlanner.mockImplementation(() => planner as unknown as SyncPlanner);
-	mockedSyncExecutor.mockImplementation(() => executor as unknown as SyncExecutor);
+	mockedSyncPlanner.mockImplementation(function () { return planner as unknown as SyncPlanner; });
+	mockedSyncExecutor.mockImplementation(function () { return executor as unknown as SyncExecutor; });
 
 	const engine = new SyncEngine(
 		app,
@@ -169,7 +170,7 @@ function createEngineContext(overrides: Partial<S3SyncSettings> = {}): EngineCon
  */
 describe('SyncEngine', () => {
 	beforeEach(() => {
-		jest.clearAllMocks();
+		vi.clearAllMocks();
 	});
 
 	/**
@@ -201,7 +202,7 @@ describe('SyncEngine', () => {
 
 		it('resets isSyncing to false after a failed sync when the planner throws', async () => {
 			const context = createEngineContext();
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 			context.planner.buildPlan.mockRejectedValueOnce(new Error('planner exploded'));
 
 			const result = await context.engine.sync();
@@ -273,7 +274,7 @@ describe('SyncEngine', () => {
 				}
 				return undefined;
 			});
-			const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(12_345);
+			const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(12_345);
 
 			await context.engine.sync();
 
@@ -288,7 +289,7 @@ describe('SyncEngine', () => {
 
 		it('does not record a destination fingerprint when planning fails', async () => {
 			const context = createEngineContext();
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 			context.journal.getMetadata.mockImplementation(async (key: string) => {
 				if (key === 'destinationFingerprint') {
 					return undefined;
@@ -309,7 +310,7 @@ describe('SyncEngine', () => {
 
 		it('persists lastSuccessfulSyncAt metadata after a successful sync', async () => {
 			const context = createEngineContext();
-			const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(12_345);
+			const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(12_345);
 
 			await context.engine.sync();
 
@@ -319,7 +320,7 @@ describe('SyncEngine', () => {
 
 		it('blocks sync when the destination fingerprint differs from the stored value', async () => {
 			const context = createEngineContext();
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 			context.journal.getMetadata.mockImplementation(async (key: string) => {
 				if (key === 'destinationFingerprint') {
 					return JSON.stringify({ bucket: 'other-bucket', region: context.settings.region });
@@ -359,7 +360,7 @@ describe('SyncEngine', () => {
 
 		it('blocks the plan when changed synced files exceed the protection threshold', async () => {
 			const context = createEngineContext();
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 			context.planner.buildPlan.mockResolvedValueOnce(createPlan(
 				[createPlanItem('notes/one.md', 'upload'), createPlanItem('notes/two.md', 'upload')],
 				{ syncedFileCount: 9, changedSyncedFileCount: 5 },
@@ -419,7 +420,7 @@ describe('SyncEngine', () => {
 				}
 				return undefined;
 			});
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
 			const result = await context.engine.sync();
 
@@ -443,8 +444,8 @@ describe('SyncEngine', () => {
 
 		it('wraps an unexpected planner Error into a failed SyncResult', async () => {
 			const context = createEngineContext();
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-			const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(54_321);
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+			const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(54_321);
 			context.planner.buildPlan.mockRejectedValueOnce(new Error('planner exploded'));
 
 			const result = await context.engine.sync();
@@ -465,8 +466,8 @@ describe('SyncEngine', () => {
 
 		it('wraps a non-Error throwable into a failed SyncResult with an unknown error message', async () => {
 			const context = createEngineContext();
-			const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-			const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(98_765);
+			const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+			const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(98_765);
 			context.planner.buildPlan.mockRejectedValueOnce('bad payload');
 
 			const result = await context.engine.sync();
@@ -560,7 +561,7 @@ describe('SyncEngine', () => {
 				[localFile.path, localFile],
 				[remoteCopy.path, remoteCopy],
 			]);
-			jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
+			vi.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
 			context.journal.getAllConflicts.mockResolvedValue([
 				{
 					path: 'notes/a.md',
@@ -586,7 +587,7 @@ describe('SyncEngine', () => {
 				[localFile.path, localFile],
 				[remoteCopy.path, remoteCopy],
 			]);
-			jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
+			vi.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
 			context.journal.getAllConflicts.mockResolvedValue([
 				{
 					path: 'notes/a.md',
@@ -615,7 +616,7 @@ describe('SyncEngine', () => {
 			const context = createEngineContext();
 			const remoteCopy: VaultFile = { path: 'notes/REMOTE_a.md', stat: { mtime: 2, size: 6 } };
 			const files = new Map<string, VaultFile>([[remoteCopy.path, remoteCopy]]);
-			jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
+			vi.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
 			context.journal.getAllConflicts.mockResolvedValue([
 				{
 					path: 'notes/a.md',
@@ -643,7 +644,7 @@ describe('SyncEngine', () => {
 		it('remote-only + remote: renames REMOTE_ to path and clears conflict', async () => {
 			const context = createEngineContext();
 			const remoteCopy: VaultFile = { path: 'notes/REMOTE_a.md', stat: { mtime: 2, size: 6 } };
-			jest.mocked(context.app.getAbstractFileByPath)
+			vi.mocked(context.app.getAbstractFileByPath)
 				.mockImplementation(async (p) => (p === remoteCopy.path ? remoteCopy : null));
 			context.journal.getConflict.mockResolvedValue({
 				path: 'notes/a.md',
@@ -662,7 +663,7 @@ describe('SyncEngine', () => {
 			const context = createEngineContext();
 			const localFile: VaultFile = { path: 'notes/a.md', stat: { mtime: 1, size: 5 } };
 			const files = new Map<string, VaultFile>([[localFile.path, localFile]]);
-			jest.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
+			vi.mocked(context.app.getAbstractFileByPath).mockImplementation(async (p) => files.get(p) ?? null);
 			context.journal.getConflict.mockResolvedValue({
 				path: 'notes/a.md',
 				mode: 'local-only',

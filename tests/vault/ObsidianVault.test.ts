@@ -1,3 +1,4 @@
+import { describe, expect, it, vi } from 'vitest';
 import { TFile } from 'obsidian';
 import type { App } from 'obsidian';
 import { createObsidianVault } from '../../src/vault/ObsidianVault';
@@ -16,14 +17,14 @@ function createApp() {
 	]);
 
 	const adapter = {
-		exists: jest.fn((path: string) => Promise.resolve(path === '.claude')),
-		stat: jest.fn((path: string) => {
+		exists: vi.fn((path: string) => Promise.resolve(path === '.claude')),
+		stat: vi.fn((path: string) => {
 			if (path === '.claude' || path === '.claude/skills' || path === '.claude/skills/qmd') {
 				return Promise.resolve({ type: 'folder', ctime: 0, mtime: 0, size: 0 });
 			}
 			return Promise.resolve(files.get(path) ?? null);
 		}),
-		list: jest.fn((path: string) => {
+		list: vi.fn((path: string) => {
 			const listing: Record<string, { files: string[]; folders: string[] }> = {
 				'.claude': { files: ['.claude/settings.json'], folders: ['.claude/skills'] },
 				'.claude/skills': { files: [], folders: ['.claude/skills/qmd'] },
@@ -31,26 +32,26 @@ function createApp() {
 			};
 			return Promise.resolve(listing[path] ?? { files: [], folders: [] });
 		}),
-		readBinary: jest.fn(() => Promise.resolve(new ArrayBuffer(3))),
-		writeBinary: jest.fn(() => Promise.resolve()),
-		mkdir: jest.fn(() => Promise.resolve()),
-		trashLocal: jest.fn(() => Promise.resolve()),
-		rename: jest.fn(() => Promise.resolve()),
+		readBinary: vi.fn(() => Promise.resolve(new ArrayBuffer(3))),
+		writeBinary: vi.fn(() => Promise.resolve()),
+		mkdir: vi.fn(() => Promise.resolve()),
+		trashLocal: vi.fn(() => Promise.resolve()),
+		rename: vi.fn(() => Promise.resolve()),
 	};
 
 	const vault = {
 		adapter,
 		configDir: '.obsidian',
-		getFiles: jest.fn(() => []),
-		getAbstractFileByPath: jest.fn(() => null),
-		readBinary: jest.fn(() => Promise.resolve(new ArrayBuffer(8))),
-		modifyBinary: jest.fn(() => Promise.resolve()),
-		createBinary: jest.fn(() => Promise.resolve(null)),
-		createFolder: jest.fn(() => Promise.resolve(null)),
-		rename: jest.fn(() => Promise.resolve()),
+		getFiles: vi.fn(() => []),
+		getAbstractFileByPath: vi.fn(() => null),
+		readBinary: vi.fn(() => Promise.resolve(new ArrayBuffer(8))),
+		modifyBinary: vi.fn(() => Promise.resolve()),
+		createBinary: vi.fn(() => Promise.resolve(null)),
+		createFolder: vi.fn(() => Promise.resolve(null)),
+		rename: vi.fn(() => Promise.resolve()),
 	};
 
-	const app = { vault, fileManager: { trashFile: jest.fn(() => Promise.resolve()) } };
+	const app = { vault, fileManager: { trashFile: vi.fn(() => Promise.resolve()) } };
 	return { app: app as unknown as App, adapter, vault };
 }
 

@@ -1,3 +1,4 @@
+import { describe, expect, it, test } from 'vitest';
 import { awsUriEncode, encodeS3Path, signS3Request } from '../../src/storage/sigv4';
 
 describe('sigv4', () => {

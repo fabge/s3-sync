@@ -1,3 +1,4 @@
+import { describe, expect, it } from 'vitest';
 import { decide } from '../../src/sync/SyncDecisionTable';
 import { DecisionInput, SyncPlanItem } from '../../src/types';
 

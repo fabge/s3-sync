@@ -1,3 +1,4 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 /** Runs the real engine, planner, executor, and journal on a temp directory and an in-memory S3. */
 
 import { createHash } from 'node:crypto';
@@ -70,11 +71,11 @@ describe('sync end to end', () => {
 		root = await fs.mkdtemp(path.join(os.tmpdir(), 's3-sync-test-'));
 		objects = new Map();
 		deniedKeys = new Set();
-		jest.spyOn(console, 'error').mockImplementation(() => undefined);
+		vi.spyOn(console, 'error').mockImplementation(() => undefined);
 	});
 
 	afterEach(async () => {
-		jest.restoreAllMocks();
+		vi.restoreAllMocks();
 		await fs.rm(root, { recursive: true, force: true });
 	});
 
