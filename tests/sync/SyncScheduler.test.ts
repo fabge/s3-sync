@@ -1,9 +1,3 @@
-jest.mock('obsidian');
-
-jest.mock('../../src/sync/SyncEngine', () => ({
-	SyncEngine: jest.fn(),
-}));
-
 import { SyncScheduler } from '../../src/sync/SyncScheduler';
 import { SyncEngine } from '../../src/sync/SyncEngine';
 import {

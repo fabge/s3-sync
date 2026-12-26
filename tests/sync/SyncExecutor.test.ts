@@ -1,13 +1,3 @@
-jest.mock('obsidian');
-
-jest.mock('../../src/storage/S3Provider', () => ({
-	S3Provider: jest.fn(),
-}));
-
-jest.mock('../../src/sync/SyncJournal', () => ({
-	SyncJournal: jest.fn(),
-}));
-
 jest.mock('../../src/utils/fingerprint', () => ({
 	fingerprint: jest.fn(),
 }));
@@ -73,8 +63,6 @@ interface VaultWithMocks {
 	createFolder: jest.Mock<Promise<TFolder>, [string]>;
 	createBinary: jest.Mock<Promise<TFile>, [string, ArrayBuffer]>;
 	modifyBinary: jest.Mock<Promise<void>, [TFile, ArrayBuffer]>;
-	create: jest.Mock<Promise<TFile>, [string, string]>;
-	modify: jest.Mock<Promise<void>, [TFile, string]>;
 }
 
 interface FileManagerWithMocks {
@@ -117,7 +105,6 @@ interface ExecutorInternals {
 	writeLocalFile(path: string, content: Uint8Array): Promise<VaultFile>;
 	ensureParentFolders(path: string): Promise<void>;
 	toSyncError(path: string, action: SyncAction, error: unknown): SyncError;
-	log(message: string): void;
 }
 
 interface ExecutorContext {
@@ -211,16 +198,6 @@ function createExecutorContext(): ExecutorContext {
 	const vault = new Vault() as unknown as VaultWithMocks;
 	vault.getAbstractFileByPath = jest.fn((path: string) => vaultEntries.get(path) ?? null);
 	vault.readBinary = jest.fn((_file: TFile) => Promise.resolve(new ArrayBuffer(0)));
-	vault.create = jest.fn(async (path: string, data: string) => {
-		const file = new TestTFile(path, data);
-		vaultEntries.set(path, file);
-		return file;
-	});
-	vault.modify = jest.fn(async (file: TFile, data: string) => {
-		const mutableFile = file as TestTFile;
-		mutableFile.content = data;
-		mutableFile.stat = { ...mutableFile.stat, size: data.length };
-	});
 	vault.createBinary = jest.fn(async (path: string, data: ArrayBuffer) => {
 		const content = new Uint8Array(data);
 		const file = new TestTFile(path, content, { size: content.byteLength });

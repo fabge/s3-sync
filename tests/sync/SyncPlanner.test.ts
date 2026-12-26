@@ -19,21 +19,6 @@ import { S3Provider } from '../../src/storage/S3Provider';
 import { SyncJournal } from '../../src/sync/SyncJournal';
 import { fingerprint } from '../../src/utils/fingerprint';
 
-jest.mock('../../src/storage/S3Provider', () => ({
-	S3Provider: jest.fn().mockImplementation(() => ({
-		listObjects: jest.fn(),
-		headObject: jest.fn(),
-		downloadFileWithMetadata: jest.fn(),
-	})),
-}));
-
-jest.mock('../../src/sync/SyncJournal', () => ({
-	SyncJournal: jest.fn().mockImplementation(() => ({
-		getAllStateRecords: jest.fn(),
-		getAllConflicts: jest.fn(),
-	})),
-}));
-
 jest.mock('../../src/utils/fingerprint', () => ({
 	fingerprint: jest.fn(),
 }));

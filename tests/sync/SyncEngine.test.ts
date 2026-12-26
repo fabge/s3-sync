@@ -1,14 +1,3 @@
-jest.mock('obsidian');
-
-jest.mock('../../src/storage/S3Provider', () => ({
-	S3Provider: jest.fn(),
-}));
-
-jest.mock('../../src/sync/SyncJournal', () => ({
-	SyncJournal: jest.fn(),
-	DESTINATION_FINGERPRINT_KEY: 'destinationFingerprint',
-}));
-
 jest.mock('../../src/sync/SyncPlanner', () => ({
 	SyncPlanner: jest.fn(),
 }));
