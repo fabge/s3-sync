@@ -1,21 +1,9 @@
-import tseslint from 'typescript-eslint';
 import obsidianmd from "eslint-plugin-obsidianmd";
-import globals from "globals";
-import { globalIgnores } from "eslint/config";
+import { defineConfig, globalIgnores } from "eslint/config";
 
-export default tseslint.config(
+export default defineConfig(
 	{
 		languageOptions: {
-			globals: {
-				...globals.browser,
-				// Obsidian-provided globals for popout-window compatibility.
-				// `activeDocument` resolves to the focused document (main or
-				// popout) and `activeWindow` to the focused window. The lint
-				// rules in `eslint-plugin-obsidianmd` push code toward these
-				// over the bare `document` / `window`.
-				activeDocument: "readonly",
-				activeWindow: "readonly",
-			},
 			parserOptions: {
 				projectService: {
 					allowDefaultProject: [
@@ -28,6 +16,10 @@ export default tseslint.config(
 		},
 	},
 	...obsidianmd.configs.recommended,
+	{
+		// TypeScript reports unknown names itself.
+		rules: { "no-undef": "off" },
+	},
 	globalIgnores([
 		"node_modules",
 		"dist",
@@ -36,6 +28,7 @@ export default tseslint.config(
 		"cli",
 		"esbuild.config.mjs",
 		"eslint.config.js",
+		"vitest.config.mjs",
 		"main.js",
 	]),
 );
