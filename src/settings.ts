@@ -90,6 +90,19 @@ export class S3SyncSettingTab extends PluginSettingTab {
 		this.renderAdvancedSection(containerEl);
 	}
 
+	private bindTextSetting(
+		text: TextComponent,
+		key: 'region' | 'bucket' | 'prefix' | 'accessKeyId' | 'secretAccessKey',
+	): void {
+		text.setValue(this.plugin.settings[key]);
+		this.registerBlurSave(text, async () => {
+			const next = text.getValue().trim();
+			if (next === this.plugin.settings[key]) return;
+			this.plugin.settings[key] = next;
+			await this.plugin.saveSettings();
+		});
+	}
+
 	private renderConnectionSection(containerEl: HTMLElement): void {
 		new Setting(containerEl).setName('Connection').setHeading();
 
@@ -99,13 +112,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.addText((text) => {
 				// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal example value
 				text.setPlaceholder('eu-central-1');
-				text.setValue(this.plugin.settings.region);
-				this.registerBlurSave(text, async () => {
-					const next = text.getValue().trim();
-					if (next === this.plugin.settings.region) return;
-					this.plugin.settings.region = next;
-					await this.plugin.saveSettings();
-				});
+				this.bindTextSetting(text, 'region');
 			});
 
 		new Setting(containerEl)
@@ -114,13 +121,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.addText((text) => {
 				// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal example value
 				text.setPlaceholder('bucket-name');
-				text.setValue(this.plugin.settings.bucket);
-				this.registerBlurSave(text, async () => {
-					const next = text.getValue().trim();
-					if (next === this.plugin.settings.bucket) return;
-					this.plugin.settings.bucket = next;
-					await this.plugin.saveSettings();
-				});
+				this.bindTextSetting(text, 'bucket');
 			});
 
 		new Setting(containerEl)
@@ -129,13 +130,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.addText((text) => {
 				// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal example value
 				text.setPlaceholder('notes/');
-				text.setValue(this.plugin.settings.prefix);
-				this.registerBlurSave(text, async () => {
-					const next = text.getValue().trim();
-					if (next === this.plugin.settings.prefix) return;
-					this.plugin.settings.prefix = next;
-					await this.plugin.saveSettings();
-				});
+				this.bindTextSetting(text, 'prefix');
 			});
 
 		new Setting(containerEl)
@@ -143,13 +138,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.setDesc('Access key for the bucket')
 			.addText((text) => {
 				text.inputEl.type = 'password';
-				text.setValue(this.plugin.settings.accessKeyId);
-				this.registerBlurSave(text, async () => {
-					const next = text.getValue().trim();
-					if (next === this.plugin.settings.accessKeyId) return;
-					this.plugin.settings.accessKeyId = next;
-					await this.plugin.saveSettings();
-				});
+				this.bindTextSetting(text, 'accessKeyId');
 			});
 
 		new Setting(containerEl)
@@ -157,13 +146,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.setDesc('Secret access key for the bucket')
 			.addText((text) => {
 				text.inputEl.type = 'password';
-				text.setValue(this.plugin.settings.secretAccessKey);
-				this.registerBlurSave(text, async () => {
-					const next = text.getValue().trim();
-					if (next === this.plugin.settings.secretAccessKey) return;
-					this.plugin.settings.secretAccessKey = next;
-					await this.plugin.saveSettings();
-				});
+				this.bindTextSetting(text, 'secretAccessKey');
 			});
 
 		new Setting(containerEl)
