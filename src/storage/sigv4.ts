@@ -16,6 +16,7 @@ export interface SigV4RequestInput {
 	query?: Record<string, string>;
 	headers?: Record<string, string>;
 	body?: Uint8Array;
+	payloadHash?: string;
 	date?: Date;
 }
 
@@ -62,9 +63,11 @@ export async function signS3Request(
 	credentials: SigV4Credentials,
 ): Promise<SignedRequest> {
 	const { amzDate, dateStamp } = formatAmzDate(input.date ?? new Date());
-	const payloadHash = input.body && input.body.byteLength > 0
-		? toHex(await sha256(input.body))
-		: EMPTY_PAYLOAD_HASH;
+	const payloadHash = input.payloadHash ?? (
+		input.body && input.body.byteLength > 0
+			? toHex(await sha256(input.body))
+			: EMPTY_PAYLOAD_HASH
+	);
 
 	const canonicalQuery = buildCanonicalQueryString(input.query);
 	const canonicalHeadersMap = new Map<string, string>();

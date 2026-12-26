@@ -208,13 +208,17 @@ export class SyncExecutor {
 		// If the remote object was stored under a legacy NFD key, write canonical NFC
 		// and clean up the old NFD key after upload succeeds.
 		const replacingLegacyNfdKey = item.remoteKey !== undefined && item.remoteKey !== item.path;
-		const etag = await this.s3Provider.uploadFile(item.path, content, {
+		const uploadOptions: Parameters<S3Provider['uploadFile']>[2] = {
 			ifMatch: (item.expectRemoteAbsent || replacingLegacyNfdKey) ? undefined : item.expectedRemoteEtag,
 			ifNoneMatch: (item.expectRemoteAbsent || replacingLegacyNfdKey) ? '*' : undefined,
 			metadata: {
 				'obsidian-fingerprint': contentFingerprint,
 			},
-		});
+		};
+		if (/^sha256:[0-9a-f]{64}$/.test(contentFingerprint)) {
+			uploadOptions.payloadHash = contentFingerprint.slice(7);
+		}
+		const etag = await this.s3Provider.uploadFile(item.path, content, uploadOptions);
 
 		if (replacingLegacyNfdKey && item.remoteKey) {
 			await this.s3Provider.deleteFile(item.remoteKey, item.expectedRemoteEtag);

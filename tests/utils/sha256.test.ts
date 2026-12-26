@@ -19,9 +19,25 @@ describe('sha256 / hmacSha256', () => {
 		['55 bytes (boundary)', enc.encode('a'.repeat(55))],
 		['56 bytes (boundary)', enc.encode('a'.repeat(56))],
 		['64 bytes (exact block)', enc.encode('a'.repeat(64))],
+		['128 bytes (two exact blocks)', enc.encode('a'.repeat(128))],
 		['multi-block utf8', enc.encode('Obsidian S3 Sync — üöä 🚀 '.repeat(25))],
 	])('sha256Js matches Node crypto for %s', (_label, data) => {
 		expect(toHex(sha256Js(data))).toBe(nodeSha256Hex(data));
+	});
+
+	it.each([
+		['short slice', 7, 14],
+		['exact-block slice', 5, 69],
+		['multi-block slice with 56-byte tail', 11, 11 + 120],
+		['multi-block slice', 9, 9 + 140],
+	])('sha256Js matches Node crypto for non-zero-offset %s', (_label, start, end) => {
+		const backing = new Uint8Array(200);
+		for (let i = 0; i < backing.byteLength; i++) {
+			backing[i] = (i * 31 + 17) & 0xff;
+		}
+		const slice = backing.subarray(start, end);
+		expect(slice.byteOffset).toBe(start);
+		expect(toHex(sha256Js(slice))).toBe(nodeSha256Hex(slice));
 	});
 
 	it('sha256 async matches Node crypto for sliced Uint8Array views', async () => {

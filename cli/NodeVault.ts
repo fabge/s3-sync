@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { VaultEntry, VaultFile, VaultFolder, VaultLike } from '../src/types';
+import { toArrayBuffer } from '../src/utils/vaultFiles';
 import { hiddenRoots, isNeverSyncable, MAX_HIDDEN_DEPTH } from '../src/vault/hiddenPaths';
 
 export interface NodeVault extends VaultLike {
@@ -156,7 +157,7 @@ export function createNodeVault(
 
 		async readBinary(file: VaultFile): Promise<ArrayBuffer> {
 			const buf = await fs.readFile(resolveVaultPath(file.path));
-			return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+			return toArrayBuffer(buf);
 		},
 
 		async modifyBinary(file: VaultFile, data: ArrayBuffer): Promise<VaultFile> {

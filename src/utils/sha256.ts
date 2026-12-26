@@ -25,16 +25,21 @@ function rotr(x: number, n: number): number {
 }
 
 export function sha256Js(data: Uint8Array): Uint8Array {
-	const bitLen = data.byteLength * 8;
-	const paddedLen = ((data.byteLength + 9 + 63) >> 6) << 6;
-	const padded = new Uint8Array(paddedLen);
-	padded.set(data);
-	padded[data.byteLength] = 0x80;
+	const len = data.byteLength;
+	const tailLen = len % 64;
+	const fullBlocksLen = len - tailLen;
+	const tailBlockLen = tailLen < 56 ? 64 : 128;
+	const tail = new Uint8Array(tailBlockLen);
+	if (tailLen > 0) {
+		tail.set(data.subarray(fullBlocksLen));
+	}
+	tail[tailLen] = 0x80;
 
-	const view = new DataView(padded.buffer);
+	const bitLen = len * 8;
+	const tailView = new DataView(tail.buffer);
 	// Write 64-bit big-endian bit length (safe up to 2^53 bits ≈ 1 PB).
-	view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-	view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+	tailView.setUint32(tailBlockLen - 8, Math.floor(bitLen / 0x100000000), false);
+	tailView.setUint32(tailBlockLen - 4, bitLen >>> 0, false);
 
 	let h0 = H0[0]!;
 	let h1 = H0[1]!;
@@ -47,7 +52,7 @@ export function sha256Js(data: Uint8Array): Uint8Array {
 
 	const w = new Uint32Array(64);
 
-	for (let offset = 0; offset < paddedLen; offset += 64) {
+	const compressBlock = (view: DataView, offset: number): void => {
 		for (let i = 0; i < 16; i++) {
 			w[i] = view.getUint32(offset + i * 4, false);
 		}
@@ -92,6 +97,16 @@ export function sha256Js(data: Uint8Array): Uint8Array {
 		h5 = (h5 + f) >>> 0;
 		h6 = (h6 + g) >>> 0;
 		h7 = (h7 + h) >>> 0;
+	};
+
+	if (fullBlocksLen > 0) {
+		const dataView = new DataView(data.buffer, data.byteOffset, data.byteLength);
+		for (let offset = 0; offset < fullBlocksLen; offset += 64) {
+			compressBlock(dataView, offset);
+		}
+	}
+	for (let offset = 0; offset < tailBlockLen; offset += 64) {
+		compressBlock(tailView, offset);
 	}
 
 	const out = new Uint8Array(32);

@@ -271,7 +271,12 @@ export class S3Provider {
 	async uploadFile(
 		key: string,
 		content: Uint8Array,
-		options?: { ifMatch?: string; ifNoneMatch?: string; metadata?: Record<string, string> },
+		options?: {
+			ifMatch?: string;
+			ifNoneMatch?: string;
+			metadata?: Record<string, string>;
+			payloadHash?: string;
+		},
 	): Promise<string> {
 		const headers: Record<string, string> = {
 			'content-type': contentTypeForPath(key),
@@ -285,7 +290,11 @@ export class S3Provider {
 			headers[`x-amz-meta-${metaKey.toLowerCase()}`] = metaValue;
 		}
 
-		const response = await this.send('PUT', this.fullKey(key), { headers, body: content });
+		const response = await this.send('PUT', this.fullKey(key), {
+			headers,
+			body: content,
+			payloadHash: options?.payloadHash,
+		});
 		const responseHeaders = lowerCaseHeaders(response.headers);
 		return normalizeEntityTag(responseHeaders['etag']);
 	}
@@ -392,6 +401,7 @@ export class S3Provider {
 			query?: Record<string, string>;
 			headers?: Record<string, string>;
 			body?: Uint8Array;
+			payloadHash?: string;
 		},
 	): Promise<HttpResponse> {
 		const region = this.settings.region || 'eu-central-1';
@@ -408,6 +418,7 @@ export class S3Provider {
 						query: options?.query,
 						headers: options?.headers,
 						body: options?.body,
+						payloadHash: options?.payloadHash,
 					},
 					{
 						accessKeyId: this.settings.accessKeyId,

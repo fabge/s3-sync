@@ -1,6 +1,7 @@
-import { describe, expect, it, test, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { HttpRequestParams, HttpResponse, S3Provider } from '../../src/storage/S3Provider';
 import { DEFAULT_SETTINGS, S3SyncSettings } from '../../src/types';
+import { sha256, toHex } from '../../src/utils/sha256';
 
 function createSettings(overrides: Partial<S3SyncSettings> = {}): S3SyncSettings {
 	return {
@@ -59,6 +60,32 @@ describe('S3Provider', () => {
 
 		expect(requestFn.mock.calls[0]![0].headers?.['if-match']).toBe('"abc123"');
 		expect(etag).toBe('returned-etag');
+	});
+
+	it('threads precomputed payloadHash into SigV4 signing without re-hashing the upload body', async () => {
+		const body = new TextEncoder().encode('upload payload');
+		const payloadHash = toHex(await sha256(body));
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
+			.mockResolvedValue(makeResponse(200, { headers: { ETag: '"etag-1"' } }));
+		const provider = new S3Provider(createSettings(), { requestFn });
+
+		vi.useFakeTimers();
+		const digestSpy = vi.spyOn(crypto.subtle, 'digest');
+		try {
+			vi.setSystemTime(new Date('2026-01-01T12:00:00Z'));
+			await provider.uploadFile('vault/test.md', body);
+			expect(digestSpy).toHaveBeenCalledTimes(2);
+
+			digestSpy.mockClear();
+			await provider.uploadFile('vault/test.md', body, { payloadHash });
+			expect(digestSpy).toHaveBeenCalledTimes(1);
+
+			expect(requestFn.mock.calls[1]![0].headers).toEqual(requestFn.mock.calls[0]![0].headers);
+			expect(requestFn.mock.calls[1]![0].headers?.['x-amz-content-sha256']).toBe(payloadHash);
+		} finally {
+			digestSpy.mockRestore();
+			vi.useRealTimers();
+		}
 	});
 
 	it('paginates ListObjectsV2, decodes XML entities, and ignores folder markers', async () => {

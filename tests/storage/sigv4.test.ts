@@ -1,5 +1,6 @@
-import { describe, expect, it, test } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { awsUriEncode, encodeS3Path, signS3Request } from '../../src/storage/sigv4';
+import { sha256, toHex } from '../../src/utils/sha256';
 
 describe('sigv4', () => {
 	it('encodes RFC 3986 reserved characters including !\'()*', () => {
@@ -65,5 +66,36 @@ describe('sigv4', () => {
 		expect(signed.headers['authorization']).toContain(
 			'SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-meta-obsidian-fingerprint',
 		);
+	});
+
+	it('reuses a precomputed payloadHash to produce an identical signature without re-hashing body', async () => {
+		const body = new TextEncoder().encode('precomputed upload body');
+		const payloadHash = toHex(await sha256(body));
+		const baseInput = {
+			method: 'PUT' as const,
+			host: 'my-bucket.s3.eu-central-1.amazonaws.com',
+			path: '/notes/a.md',
+			headers: { 'content-type': 'text/markdown; charset=utf-8' },
+			body,
+			date: new Date('2026-01-01T12:00:00Z'),
+		};
+		const credentials = {
+			accessKeyId: 'AKIAEXAMPLE',
+			secretAccessKey: 'SECRETEXAMPLE',
+			region: 'eu-central-1',
+		};
+
+		const digestSpy = vi.spyOn(crypto.subtle, 'digest');
+		try {
+			const computed = await signS3Request(baseInput, credentials);
+			expect(digestSpy).toHaveBeenCalledTimes(2);
+
+			digestSpy.mockClear();
+			const reused = await signS3Request({ ...baseInput, payloadHash }, credentials);
+			expect(digestSpy).toHaveBeenCalledTimes(1);
+			expect(reused).toEqual(computed);
+		} finally {
+			digestSpy.mockRestore();
+		}
 	});
 });

@@ -75,4 +75,20 @@ describe('NodeVault', () => {
 		const vault = createNodeVault(tempDir);
 		await expect(vault.scan()).rejects.toThrow(/Symlink not supported at link\.md/);
 	});
+
+	it('reads empty and small files into exact-length ArrayBuffers without pooled slab bytes', async () => {
+		await fs.writeFile(path.join(tempDir, 'empty.md'), '');
+		await fs.writeFile(path.join(tempDir, 'small.md'), 'abc');
+
+		const vault = createNodeVault(tempDir);
+		await vault.scan();
+		const byPath = new Map(vault.getFiles().map((f) => [f.path, f]));
+
+		const emptyBuf = await vault.readBinary(byPath.get('empty.md')!);
+		expect(emptyBuf.byteLength).toBe(0);
+
+		const smallBuf = await vault.readBinary(byPath.get('small.md')!);
+		expect(smallBuf.byteLength).toBe(3);
+		expect(Buffer.from(smallBuf).toString('utf8')).toBe('abc');
+	});
 });

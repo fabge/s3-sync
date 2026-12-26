@@ -7,10 +7,19 @@ export async function readVaultFile(vault: VaultLike, file: VaultFile): Promise<
 }
 
 /**
- * Slice a `Uint8Array` view into a compact, zero-offset `ArrayBuffer`. A view
- * may cover only part of a larger buffer, so passing `.buffer` directly to APIs
- * like S3 `PutObject` could send unexpected extra bytes.
+ * Return an exact, zero-offset `ArrayBuffer` for a `Uint8Array` view. Reuses
+ * `.buffer` directly when the view already spans the full `ArrayBuffer`, and
+ * copies via `new Uint8Array(content)` for partial, shared, or Node `Buffer`
+ * views (whose `.slice()` aliases the pooled slab rather than copying) so APIs
+ * like S3 `PutObject` never send unexpected extra bytes.
  */
 export function toArrayBuffer(content: Uint8Array): ArrayBuffer {
-    return content.buffer.slice(content.byteOffset, content.byteOffset + content.byteLength);
+    if (
+        content.buffer instanceof ArrayBuffer
+        && content.byteOffset === 0
+        && content.byteLength === content.buffer.byteLength
+    ) {
+        return content.buffer;
+    }
+    return new Uint8Array(content).buffer;
 }

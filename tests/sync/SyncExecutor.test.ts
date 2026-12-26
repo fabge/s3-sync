@@ -671,6 +671,27 @@ describe('SyncExecutor', () => {
 			expect(journal.deleteConflict).toHaveBeenCalledWith('notes/test.md');
 		});
 
+		it('passes payloadHash to uploadFile when fingerprint is a sha256 digest', async () => {
+			const { internals, app, addFile, s3Provider } = createExecutorContext();
+			const file = addFile('notes/test.md', 'upload me', { mtime: 444, size: 9 });
+			const hex = 'a'.repeat(64);
+			app.vault.getAbstractFileByPath.mockReturnValue(file);
+			mockedReadVaultFile.mockResolvedValue(encode('upload me'));
+			mockedFingerprint.mockResolvedValue(`sha256:${hex}`);
+			s3Provider.uploadFile.mockResolvedValue('etag-uploaded');
+
+			await internals.executeUpload(createPlanItem('upload', { expectedRemoteEtag: 'expected-etag' }));
+
+			expect(s3Provider.uploadFile).toHaveBeenCalledWith('notes/test.md', new TextEncoder().encode('upload me'), {
+				ifMatch: 'expected-etag',
+				ifNoneMatch: undefined,
+				metadata: {
+					'obsidian-fingerprint': `sha256:${hex}`,
+				},
+				payloadHash: hex,
+			});
+		});
+
 		it('uploads with If-Match when an expected remote ETag is provided', async () => {
 			const { internals, app, addFile, s3Provider } = createExecutorContext();
 			const file = addFile('notes/test.md', 'upload me', { mtime: 444, size: 9 });
