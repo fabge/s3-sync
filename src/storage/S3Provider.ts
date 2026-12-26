@@ -449,7 +449,7 @@ export class S3Provider {
 					throw error;
 				}
 				await new Promise((resolve) =>
-					window.setTimeout(resolve, this.retryBaseDelayMs * attempt),
+					setTimeout(resolve, this.retryBaseDelayMs * attempt),
 				);
 			}
 		}
@@ -461,9 +461,9 @@ export class S3Provider {
 		params: HttpRequestParams,
 		timeoutMs: number,
 	): Promise<HttpResponse> {
-		let timeoutId: number | undefined;
+		let timeoutId: ReturnType<typeof setTimeout> | undefined;
 		const timeoutPromise = new Promise<never>((_, reject) => {
-			timeoutId = window.setTimeout(() => {
+			timeoutId = setTimeout(() => {
 				reject(new S3TimeoutError(timeoutMs));
 			}, timeoutMs);
 		});
@@ -472,7 +472,7 @@ export class S3Provider {
 			return await Promise.race([this.requestFn(params), timeoutPromise]);
 		} finally {
 			if (timeoutId !== undefined) {
-				window.clearTimeout(timeoutId);
+				clearTimeout(timeoutId);
 			}
 		}
 	}

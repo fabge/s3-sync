@@ -11,11 +11,6 @@ import { parsePersistedSettings } from '../src/persistedSettings';
 import { createNodeVault } from './NodeVault';
 import { fetchRequest } from './fetchRequest';
 
-// S3Provider uses `window.setTimeout` for Obsidian popout-window lint compliance.
-if (typeof (globalThis as { window?: unknown }).window === 'undefined') {
-	(globalThis as unknown as { window: typeof globalThis }).window = globalThis;
-}
-
 const USAGE = `Usage: s3-sync <command> [options]
 
 Commands:

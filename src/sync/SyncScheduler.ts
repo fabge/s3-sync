@@ -20,8 +20,8 @@ export interface SyncSchedulerOptions {
 }
 
 export class SyncScheduler {
-	private intervalId: number | null = null;
-	private debounceId: number | null = null;
+	private intervalId: ReturnType<typeof setInterval> | null = null;
+	private debounceId: ReturnType<typeof setTimeout> | null = null;
 	private isEnabled = false;
 	private lastCompletedAt = 0;
 	private settings: S3SyncSettings;
@@ -63,19 +63,19 @@ export class SyncScheduler {
 		this.isEnabled = true;
 		const intervalMs = this.settings.syncIntervalMinutes * 60 * 1000;
 
-		this.intervalId = window.setInterval(() => {
+		this.intervalId = setInterval(() => {
 			void this.triggerSync('auto');
 		}, intervalMs);
 	}
 
 	stop(): void {
 		if (this.debounceId !== null) {
-			window.clearTimeout(this.debounceId);
+			clearTimeout(this.debounceId);
 			this.debounceId = null;
 		}
 		if (!this.isEnabled) return;
 		if (this.intervalId !== null) {
-			window.clearInterval(this.intervalId);
+			clearInterval(this.intervalId);
 			this.intervalId = null;
 		}
 		this.isEnabled = false;
@@ -87,9 +87,9 @@ export class SyncScheduler {
 			return;
 		}
 		if (this.debounceId !== null) {
-			window.clearTimeout(this.debounceId);
+			clearTimeout(this.debounceId);
 		}
-		this.debounceId = window.setTimeout(() => {
+		this.debounceId = setTimeout(() => {
 			this.debounceId = null;
 			if (this.syncEngine.isInProgress()) {
 				this.notifyLocalChange();
@@ -118,7 +118,7 @@ export class SyncScheduler {
 			return null;
 		}
 		if (this.debounceId !== null) {
-			window.clearTimeout(this.debounceId);
+			clearTimeout(this.debounceId);
 			this.debounceId = null;
 		}
 

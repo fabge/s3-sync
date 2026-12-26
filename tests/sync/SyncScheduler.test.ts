@@ -71,11 +71,6 @@ describe('SyncScheduler', () => {
 		jest.useFakeTimers();
 		jest.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
 		jest.clearAllMocks();
-		Object.defineProperty(globalThis, 'window', {
-			value: globalThis,
-			configurable: true,
-			writable: true,
-		});
 		setIntervalSpy = jest.spyOn(globalThis, 'setInterval');
 		clearIntervalSpy = jest.spyOn(globalThis, 'clearInterval');
 	});
