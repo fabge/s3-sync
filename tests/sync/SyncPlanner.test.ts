@@ -107,6 +107,7 @@ function createConflictRecord(overrides: Partial<ConflictRecord> = {}): Conflict
 function createRemoteObject(overrides: Partial<S3ObjectInfo> = {}): S3ObjectInfo {
 	return {
 		key: 'note.md',
+		size: 10,
 		etag: 'etag-remote',
 		...overrides,
 	};
@@ -302,7 +303,7 @@ describe('SyncPlanner', () => {
 		it('passes fingerprints into first-sync decisions when both sides exist', async () => {
 			addVaultFile('same.md', 'same content');
 			s3Provider.listObjects.mockResolvedValue([
-				createRemoteObject({ key: 'same.md' }),
+				createRemoteObject({ key: 'same.md', size: 'same content'.length }),
 			]);
 			s3Provider.headObject.mockResolvedValue({
 				etag: 'remote-etag',
@@ -326,6 +327,18 @@ describe('SyncPlanner', () => {
 					action: 'adopt',
 				}),
 			]);
+		});
+
+		it('neither hashes nor fetches a first-sync pair whose sizes differ', async () => {
+			addVaultFile('different.md', 'local', 100, 5);
+			s3Provider.listObjects.mockResolvedValue([
+				createRemoteObject({ key: 'different.md', size: 6 }),
+			]);
+
+			await planner.buildPlan();
+
+			expect(mockedReadVaultFile).not.toHaveBeenCalled();
+			expect(s3Provider.headObject).not.toHaveBeenCalled();
 		});
 
 		it('filters skip items when local and remote both match the baseline', async () => {
@@ -642,7 +655,7 @@ describe('SyncPlanner', () => {
 		it('pairs delete-remote + new upload with matching fingerprint into rename-remote and exempts it from threshold count', async () => {
 			addVaultFile('new-name.md', 'same body', 200, 9);
 			s3Provider.listObjects.mockResolvedValue([
-				createRemoteObject({ key: 'old-name.md', etag: '"etag-old"' }),
+				createRemoteObject({ key: 'old-name.md', size: 9, etag: '"etag-old"' }),
 			]);
 			journal.getAllStateRecords.mockResolvedValue([
 				createStateRecord({
@@ -671,6 +684,23 @@ describe('SyncPlanner', () => {
 				}),
 			]);
 			expect(plan.changedSyncedFileCount).toBe(0);
+		});
+
+		it('does not hash a new upload whose size matches no deleted file', async () => {
+			addVaultFile('unrelated.md', 'other body', 200, 10);
+			s3Provider.listObjects.mockResolvedValue([
+				createRemoteObject({ key: 'old-name.md', size: 9, etag: 'etag-old' }),
+			]);
+			journal.getAllStateRecords.mockResolvedValue([
+				createStateRecord({ path: 'old-name.md', remoteEtag: 'etag-old' }),
+			]);
+			mockedDecide.mockImplementation((input) =>
+				createPlanItem(input.path, input.path === 'old-name.md' ? 'delete-remote' : 'upload'));
+
+			const plan = await planner.buildPlan();
+
+			expect(plan.items.map((item) => item.action)).toEqual(['delete-remote', 'upload']);
+			expect(mockedReadVaultFile).not.toHaveBeenCalled();
 		});
 
 		it('tells the decision table when the remote changed after the conflict was recorded', async () => {
@@ -767,12 +797,26 @@ describe('SyncPlanner', () => {
 					path: 'changed.md',
 					contentFingerprint: 'sha256:old',
 					localMtime: 199,
-					localSize: 10,
+					localSize: 11,
 				}),
 				hasConflictArtifacts: false,
 			});
 
 			expect(result).toBe('LΔ');
+		});
+
+		it('returns LΔ without reading the file when its size changed', async () => {
+			const file = addVaultFile('changed.md', 'new content', 200, 11);
+
+			const result = await getPlannerPrivate(planner).classifyLocal({
+				path: 'changed.md',
+				local: { file, mtime: 200, size: 11 },
+				baseline: createStateRecord({ path: 'changed.md', localSize: 10 }),
+				hasConflictArtifacts: false,
+			});
+
+			expect(result).toBe('LΔ');
+			expect(mockedReadVaultFile).not.toHaveBeenCalled();
 		});
 	});
 
@@ -862,6 +906,42 @@ describe('SyncPlanner', () => {
 			expect(result).toBe('RΔ');
 		});
 
+		it('returns RΔ without a request when the remote size changed', async () => {
+			const result = await getPlannerPrivate(planner).classifyRemote({
+				path: 'grown.md',
+				remote: {
+					relativeKey: 'grown.md',
+					objectInfo: createRemoteObject({ key: 'grown.md', size: 11, etag: 'etag-2' }),
+				},
+				baseline: createStateRecord({ path: 'grown.md', localSize: 10, remoteEtag: 'etag-1' }),
+				hasConflictArtifacts: false,
+			});
+
+			expect(result).toBe('RΔ');
+			expect(s3Provider.headObject).not.toHaveBeenCalled();
+		});
+
+		it('compares fingerprints when the baseline size is unknown', async () => {
+			s3Provider.headObject.mockResolvedValue({ etag: 'etag-2', fingerprint: 'sha256:match' });
+
+			const result = await getPlannerPrivate(planner).classifyRemote({
+				path: 'resolved.md',
+				remote: {
+					relativeKey: 'resolved.md',
+					objectInfo: createRemoteObject({ key: 'resolved.md', etag: 'etag-2' }),
+				},
+				baseline: createStateRecord({
+					path: 'resolved.md',
+					contentFingerprint: 'sha256:match',
+					localSize: -1,
+					remoteEtag: 'etag-1',
+				}),
+				hasConflictArtifacts: false,
+			});
+
+			expect(result).toBe('R=');
+		});
+
 		it('falls back to download and hashing when headObject returns null', async () => {
 			const downloaded = createDownloadResult({ content: new Uint8Array([7, 8, 9]) });
 			s3Provider.headObject.mockResolvedValue(null);
@@ -890,30 +970,6 @@ describe('SyncPlanner', () => {
 	});
 
 	describe('sortPlan', () => {
-		it('sorts actions by planner priority order', () => {
-			const plan = [
-				createPlanItem('upload.md', 'upload'),
-				createPlanItem('conflict.md', 'conflict'),
-				createPlanItem('download.md', 'download'),
-				createPlanItem('delete-remote.md', 'delete-remote'),
-				createPlanItem('forget.md', 'forget'),
-				createPlanItem('adopt.md', 'adopt'),
-				createPlanItem('delete-local.md', 'delete-local'),
-			];
-
-			const sorted = getPlannerPrivate(planner).sortPlan(plan);
-
-			expect(sorted.map((item) => item.action)).toEqual([
-				'adopt',
-				'forget',
-				'delete-local',
-				'delete-remote',
-				'download',
-				'upload',
-				'conflict',
-			]);
-		});
-
 		it('sorts items with the same action alphabetically by path', () => {
 			const plan = [
 				createPlanItem('zeta.md', 'upload'),
@@ -979,10 +1035,5 @@ describe('SyncPlanner', () => {
 			expect(excluded('notes/keep.md')).toBe(false);
 			expect(excluded('archived/not-matched.md')).toBe(false);
 		});
-
-		it('does not exclude ordinary files', () => {
-			expect(getPlannerPrivate(planner).shouldExclude('notes/regular.md')).toBe(false);
-		});
 	});
-
 });

@@ -66,12 +66,12 @@ describe('S3Provider', () => {
 				<IsTruncated>true</IsTruncated>
 				<NextContinuationToken>tok+1/2=</NextContinuationToken>
 				<Contents><Key>notes/</Key><ETag>"dir"</ETag></Contents>
-				<Contents><Key>notes/a &amp; b.md</Key><ETag>&quot;etag1&quot;</ETag></Contents>
+				<Contents><Key>notes/a &amp; b.md</Key><Size>12</Size><ETag>&quot;etag1&quot;</ETag></Contents>
 			</ListBucketResult>`;
 		const page2 = `<?xml version="1.0" encoding="UTF-8"?>
 			<ListBucketResult>
 				<IsTruncated>false</IsTruncated>
-				<Contents><Key>notes/c.md</Key><ETag>"etag2"</ETag></Contents>
+				<Contents><Key>notes/c.md</Key><Size>0</Size><ETag>"etag2"</ETag></Contents>
 			</ListBucketResult>`;
 
 		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
@@ -82,8 +82,8 @@ describe('S3Provider', () => {
 		const objects = await provider.listObjects();
 
 		expect(objects).toEqual([
-			{ key: 'notes/a & b.md', etag: '"etag1"' },
-			{ key: 'notes/c.md', etag: '"etag2"' },
+			{ key: 'notes/a & b.md', size: 12, etag: '"etag1"' },
+			{ key: 'notes/c.md', size: 0, etag: '"etag2"' },
 		]);
 		expect(requestFn).toHaveBeenCalledTimes(2);
 		expect(requestFn.mock.calls[1]![0].url).toContain('continuation-token=tok%2B1%2F2%3D');
@@ -180,7 +180,7 @@ describe('S3Provider', () => {
 	});
 
 	it('scopes listObjects and object operations to the configured prefix', async () => {
-		const listXml = '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>notes/a.md</Key><ETag>"e1"</ETag></Contents></ListBucketResult>';
+		const listXml = '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>notes/a.md</Key><Size>1</Size><ETag>"e1"</ETag></Contents></ListBucketResult>';
 		const requestFn = jest.fn<Promise<HttpResponse>, [HttpRequestParams]>()
 			.mockResolvedValueOnce(makeResponse(200, { text: listXml }))
 			.mockResolvedValueOnce(makeResponse(200, { headers: { ETag: '"e2"' } }));

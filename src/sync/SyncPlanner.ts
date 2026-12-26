@@ -8,6 +8,7 @@ import {
 	S3HeadResult,
 	S3ObjectInfo,
 	S3SyncSettings,
+	SyncAction,
 	SyncPlanItem,
 	SyncProgressCallback,
 	SyncStateRecord,
@@ -113,12 +114,13 @@ export class SyncPlanner {
 					const local = await this.classifyLocal(ctx);
 					const remote = await this.classifyRemote(ctx);
 
-					// Compute fingerprints when both sides exist without a baseline, or when a
-					// conflict artifact was removed and we want to adopt if identical.
-					const needsComparison =
-						(!ctx.baseline && local === 'L+' && remote === 'R+')
-						|| (ctx.conflict !== undefined && !ctx.hasConflictArtifacts && local !== 'L0' && remote !== 'R0');
-					if (needsComparison) {
+					// Both sides may hold the same content when neither matches a baseline, or when a
+					// conflict artifact was removed. Different sizes already prove they do not.
+					const mayBeIdentical =
+						(local === 'L+' && remote === 'R+')
+						|| (local === 'LΔ' && remote === 'RΔ')
+						|| (ctx.conflict !== undefined && !ctx.hasConflictArtifacts);
+					if (mayBeIdentical && ctx.local && ctx.local.size === ctx.remote?.objectInfo.size) {
 						await this.computeLocalFingerprint(ctx);
 						await this.ensureRemoteFingerprint(ctx);
 					}
@@ -207,12 +209,15 @@ export class SyncPlanner {
 		contextMap: Map<string, PathContext>,
 	): Promise<{ mergedItems: SyncPlanItem[]; renamesDetected: number }> {
 		const deletesByFp = new Map<string, SyncPlanItem[]>();
+		const deletedSizes = new Set<number>();
 		const newUploads: SyncPlanItem[] = [];
 
 		for (const item of items) {
 			if (item.action === 'delete-remote') {
-				const fp = contextMap.get(item.path)?.baseline?.contentFingerprint;
-				if (fp) {
+				const ctx = contextMap.get(item.path);
+				const fp = ctx?.baseline?.contentFingerprint;
+				if (fp && ctx.remote) {
+					deletedSizes.add(ctx.remote.objectInfo.size);
 					const list = deletesByFp.get(fp) ?? [];
 					list.push(item);
 					deletesByFp.set(fp, list);
@@ -231,7 +236,7 @@ export class SyncPlanner {
 
 		for (const upload of newUploads) {
 			const ctx = contextMap.get(upload.path);
-			if (!ctx?.local) continue;
+			if (!ctx?.local || !deletedSizes.has(ctx.local.size)) continue;
 			const fp = await this.computeLocalFingerprint(ctx);
 			upload.localFingerprint = fp;
 
@@ -354,13 +359,8 @@ export class SyncPlanner {
 		if (!ctx.local) return 'L0';
 		if (!ctx.baseline) return 'L+';
 
-		if (
-			ctx.baseline.contentFingerprint.length > 0
-			&& ctx.local.mtime === ctx.baseline.localMtime
-			&& ctx.local.size === ctx.baseline.localSize
-		) {
-			return 'L=';
-		}
+		if (ctx.local.size !== ctx.baseline.localSize) return 'LΔ';
+		if (ctx.local.mtime === ctx.baseline.localMtime) return 'L=';
 
 		const fp = await this.computeLocalFingerprint(ctx);
 		return fp === ctx.baseline.contentFingerprint ? 'L=' : 'LΔ';
@@ -374,6 +374,10 @@ export class SyncPlanner {
 		if (remoteEtag && ctx.baseline.remoteEtag && remoteEtag === ctx.baseline.remoteEtag) {
 			return 'R=';
 		}
+
+		// A resolved conflict leaves a baseline of unknown size (-1).
+		const { localSize } = ctx.baseline;
+		if (localSize >= 0 && ctx.remote.objectInfo.size !== localSize) return 'RΔ';
 
 		await this.ensureRemoteFingerprint(ctx);
 		return ctx.remoteFingerprint === ctx.baseline.contentFingerprint ? 'R=' : 'RΔ';
@@ -412,7 +416,7 @@ export class SyncPlanner {
 	}
 
 	private sortPlan(plan: SyncPlanItem[]): SyncPlanItem[] {
-		const order: Record<string, number> = {
+		const order: Record<SyncAction, number> = {
 			'adopt': 0,
 			'forget': 1,
 			'rename-remote': 2,
@@ -425,10 +429,7 @@ export class SyncPlanner {
 		};
 
 		return plan.sort((a, b) => {
-			const ao = order[a.action] ?? 99;
-			const bo = order[b.action] ?? 99;
-			if (ao !== bo) return ao - bo;
-			return a.path.localeCompare(b.path);
+			return order[a.action] - order[b.action] || a.path.localeCompare(b.path);
 		});
 	}
 

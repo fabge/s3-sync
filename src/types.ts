@@ -179,6 +179,7 @@ export interface SyncState {
 
 export interface S3ObjectInfo {
 	key: string;
+	size: number;
 	etag?: string;
 }
 

@@ -122,7 +122,7 @@ function parseListObjectsXml(xml: string): {
 		const key = extractXmlTag(block, 'Key');
 		if (!key || key.endsWith('/')) continue;
 		const etag = extractXmlTag(block, 'ETag');
-		objects.push({ key, etag });
+		objects.push({ key, size: Number(extractXmlTag(block, 'Size')), etag });
 	}
 
 	const isTruncated = isTruncatedRaw === 'true';
@@ -252,9 +252,7 @@ export class S3Provider {
 			const content = new Uint8Array(response.arrayBuffer ?? new ArrayBuffer(0));
 			return { content, ...this.toS3HeadResult(response.headers) };
 		} catch (error) {
-			if (error instanceof S3Error && (error.statusCode === 404 || error.code === 'NoSuchKey' || error.code === 'NotFound')) {
-				return null;
-			}
+			if (error instanceof S3Error && error.statusCode === 404) return null;
 			throw error;
 		}
 	}
@@ -264,9 +262,7 @@ export class S3Provider {
 			const response = await this.send('HEAD', this.fullKey(key));
 			return this.toS3HeadResult(response.headers);
 		} catch (error) {
-			if (error instanceof S3Error && (error.statusCode === 404 || error.code === 'NoSuchKey' || error.code === 'NotFound')) {
-				return null;
-			}
+			if (error instanceof S3Error && error.statusCode === 404) return null;
 			throw error;
 		}
 	}

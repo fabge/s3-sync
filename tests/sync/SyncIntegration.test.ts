@@ -32,7 +32,7 @@ function createFakeS3(objects: Map<string, StoredObject>, deniedKeys: Set<string
 	return async ({ url, method, headers = {}, body }) => {
 		const key = decodeURIComponent(new URL(url).pathname.slice(1));
 		if (key === '') {
-			const contents = [...objects].map(([k, o]) => `<Contents><Key>${k}</Key><ETag>"${o.etag}"</ETag></Contents>`);
+			const contents = [...objects].map(([k, o]) => `<Contents><Key>${k}</Key><Size>${o.body.byteLength}</Size><ETag>"${o.etag}"</ETag></Contents>`);
 			return respond(200, { text: `<ListBucketResult><IsTruncated>false</IsTruncated>${contents.join('')}</ListBucketResult>` });
 		}
 		if (deniedKeys.has(key)) return respond(403);
@@ -107,6 +107,17 @@ describe('sync end to end', () => {
 		expect(await read('REMOTE_x.md')).toBe('my own note');
 		expect(objects.get('REMOTE_x.md')?.body.toString()).toBe('my own note');
 		expect(objects.has('REMOTE_2_x.md')).toBe(false);
+	});
+
+	it('adopts the same edit made on both sides instead of reporting a conflict', async () => {
+		await write('x.md', 'base');
+		await sync();
+
+		await write('x.md', 'the same edit');
+		objects.set('x.md', stored('the same edit'));
+
+		expect((await sync()).conflicts).toEqual([]);
+		expect(await read('x.md')).toBe('the same edit');
 	});
 
 	it('avoids a REMOTE_ name that matches an excluded local file', async () => {

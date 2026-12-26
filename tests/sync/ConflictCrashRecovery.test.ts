@@ -43,7 +43,7 @@ describe('conflict crash recovery (two-phase artifactWritten)', () => {
 			protectModifyPercentage: 100,
 		};
 		const s3Provider = {
-			listObjects: jest.fn().mockResolvedValue([{ key: 'note.md', etag: '"remote-etag"' }]),
+			listObjects: jest.fn().mockResolvedValue([{ key: 'note.md', size: remoteBytes.byteLength, etag: '"remote-etag"' }]),
 			headObject: jest.fn().mockResolvedValue({ etag: 'remote-etag', fingerprint: remoteFp }),
 			downloadFileWithMetadata: jest.fn().mockResolvedValue({
 				content: remoteBytes,
