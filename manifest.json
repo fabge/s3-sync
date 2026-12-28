@@ -1,7 +1,7 @@
 {
 	"id": "s3-sync",
 	"name": "S3 Sync",
-	"version": "0.3.1",
+	"version": "0.4.0",
 	"minAppVersion": "1.11.5",
 	"description": "Minimal AWS S3 sync for your vault.",
 	"author": "fabian",
