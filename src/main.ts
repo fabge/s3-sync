@@ -1,6 +1,8 @@
 import { Notice, Platform, Plugin, requestUrl, TAbstractFile } from 'obsidian';
 import {
 	ConflictRecord,
+	ConnectionSettings,
+	S3Credentials,
 	S3SyncSettings,
 	SyncOptions,
 	SyncProgress,
@@ -47,7 +49,10 @@ export default class S3SyncPlugin extends Plugin {
 		await this.loadSettings();
 
 		const vault = createObsidianVault(this.app, this.manifest.id);
-		this.s3Provider = new S3Provider(this.settings, { requestFn: requestUrl });
+		this.s3Provider = new S3Provider(this.settings, {
+			requestFn: requestUrl,
+			credentials: () => this.readCredentials(this.settings),
+		});
 		this.conflictModal = new SyncConflictModal(
 			this.app,
 			() => {
@@ -440,7 +445,29 @@ export default class S3SyncPlugin extends Plugin {
 		await this.triggerSyncWithNotices('manual');
 	}
 
-	getS3Provider(): S3Provider | null {
-		return this.s3Provider;
+	async saveConnection(connection: ConnectionSettings): Promise<void> {
+		if (this.syncEngine?.isInProgress()) {
+			throw new Error('Wait for the current sync to finish before saving the connection.');
+		}
+		Object.assign(this.settings, connection);
+		await this.saveSettings();
+		this.onSettingsChanged();
+	}
+
+	/** Tests a connection without applying it, so unsaved edits never reach the sync engine. */
+	async testConnection(connection: ConnectionSettings): Promise<string> {
+		const provider = new S3Provider({ ...this.settings, ...connection }, {
+			requestFn: requestUrl,
+			credentials: () => this.readCredentials(connection),
+		});
+		return await provider.testConnection();
+	}
+
+	private readCredentials(connection: ConnectionSettings): S3Credentials {
+		const read = (id: string): string => (id ? this.app.secretStorage.getSecret(id) ?? '' : '');
+		return {
+			accessKeyId: read(connection.accessKeyIdSecret),
+			secretAccessKey: read(connection.secretAccessKeySecret),
+		};
 	}
 }

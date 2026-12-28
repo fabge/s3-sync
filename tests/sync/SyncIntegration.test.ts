@@ -83,11 +83,15 @@ describe('sync end to end', () => {
 	const read = (file: string): Promise<string> => fs.readFile(path.join(root, file), 'utf8');
 
 	async function sync(overrides: Partial<S3SyncSettings> = {}): Promise<SyncResult> {
-		const settings = { ...DEFAULT_SETTINGS, bucket: 'test-bucket', accessKeyId: 'id', secretAccessKey: 'secret', ...overrides };
+		const settings = { ...DEFAULT_SETTINGS, bucket: 'test-bucket', ...overrides };
 		const vault = createNodeVault(root);
 		const journal = new SyncJournal(vault);
 		await journal.initialize();
-		const provider = new S3Provider(settings, { requestFn: createFakeS3(objects, deniedKeys), retryBaseDelayMs: 1 });
+		const provider = new S3Provider(settings, {
+			credentials: () => ({ accessKeyId: 'id', secretAccessKey: 'secret' }),
+			requestFn: createFakeS3(objects, deniedKeys),
+			retryBaseDelayMs: 1,
+		});
 		await vault.scan();
 		return await new SyncEngine(vault, provider, journal, settings).sync();
 	}

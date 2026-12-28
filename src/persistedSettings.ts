@@ -26,11 +26,19 @@ export function parsePersistedSettings(
 	configDir: string,
 ): ParsedSettings {
 	const warnings: string[] = [];
+	const known: Partial<S3SyncSettings> = {};
+	for (const [key, value] of Object.entries(data ?? {})) {
+		if (key in DEFAULT_SETTINGS) {
+			Object.assign(known, { [key]: value });
+		} else {
+			warnings.push(`Dropped unknown setting "${key}".`);
+		}
+	}
 	const settings = cloneSettings({
 		...DEFAULT_SETTINGS,
-		...data,
-		excludePatterns: toPatternList('excludePatterns', data?.excludePatterns, warnings),
-		includeHiddenPaths: toPatternList('includeHiddenPaths', data?.includeHiddenPaths, warnings),
+		...known,
+		excludePatterns: toPatternList('excludePatterns', known.excludePatterns, warnings),
+		includeHiddenPaths: toPatternList('includeHiddenPaths', known.includeHiddenPaths, warnings),
 	});
 	if (typeof settings.prefix !== 'string') settings.prefix = '';
 

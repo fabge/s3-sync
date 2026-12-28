@@ -2,8 +2,8 @@
 	"id": "s3-sync",
 	"name": "S3 Sync",
 	"version": "0.3.1",
-	"minAppVersion": "1.8.7",
-	"description": "Minimal AWS S3 sync plugin for Obsidian.",
+	"minAppVersion": "1.11.5",
+	"description": "Minimal AWS S3 sync for your vault.",
 	"author": "fabian",
 	"authorUrl": "https://github.com/fabge",
 	"isDesktopOnly": false

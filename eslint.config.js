@@ -20,6 +20,11 @@ export default defineConfig(
 		// TypeScript reports unknown names itself.
 		rules: { "no-undef": "off" },
 	},
+	{
+		// The headless CLI shares this client and has no window.
+		files: ["src/storage/S3Provider.ts"],
+		rules: { "obsidianmd/prefer-window-timers": "off" },
+	},
 	globalIgnores([
 		"node_modules",
 		"dist",

@@ -4,4 +4,4 @@ This is a deliberately small reinterpretation of `ceilaolabs/obsidian-s3-sync-an
 
 Prefer deleting code over adding abstractions. Keep behavior explicit, port only upstream safety or correctness fixes that fit the current scope, and remove nearby technical debt when touching code. Tests and documentation should describe the current system rather than its history.
 
-The latest reviewed upstream release is 4.1.2 (2026-06-09). This project already includes the relevant weak-ETag handling, destination fingerprint guard, destructive-deletion safeguard, stale-journal clearing, and explicit journal reset. RustFS support, encryption, backups, store-compliance renames, and broader provider compatibility remain out of scope.
+The latest reviewed upstream release is 5.1.3 (2026-12-12). This project already includes the relevant weak-ETag handling, destination fingerprint guard, destructive-deletion safeguard, stale-journal clearing, explicit journal reset, config-folder exclusion, Keychain credentials, and staged connection edits. RustFS and Backblaze B2 support, encryption, backups, store-compliance renames, and broader provider compatibility remain out of scope.

@@ -1,6 +1,6 @@
 /** Minimal AWS S3 client with SigV4 signing, conditional writes, and timeouts. */
 
-import { cloneSettings, S3DownloadResult, S3HeadResult, S3ObjectInfo, S3SyncSettings } from '../types';
+import { cloneSettings, S3Credentials, S3DownloadResult, S3HeadResult, S3ObjectInfo, S3SyncSettings } from '../types';
 import { normalizeEntityTag } from '../utils/etags';
 import { contentTypeForPath, normalizePrefix } from '../utils/paths';
 import { toArrayBuffer } from '../utils/vaultFiles';
@@ -34,6 +34,8 @@ export type RequestUrlFn = (params: HttpRequestParams) => Promise<HttpResponse>;
 
 export interface S3ProviderOptions {
 	requestFn: RequestUrlFn;
+	/** Read per request so credentials updated outside the plugin take effect without a reload. */
+	credentials: () => S3Credentials;
 	timeoutMs?: number;
 	transferTimeoutMs?: number;
 	retryBaseDelayMs?: number;
@@ -73,12 +75,12 @@ function validateRegion(region: string): string | null {
 	return null;
 }
 
-function validateConnectionSettings(settings: S3SyncSettings): string[] {
+function validateConnectionSettings(settings: S3SyncSettings, credentials: S3Credentials): string[] {
 	const errors: string[] = [];
 	const bucketError = validateBucket(settings.bucket);
 	if (bucketError) errors.push(bucketError);
-	if (!settings.accessKeyId) errors.push('Access Key ID is required');
-	if (!settings.secretAccessKey) errors.push('Secret Access Key is required');
+	if (!credentials.accessKeyId) errors.push('Access Key ID is required');
+	if (!credentials.secretAccessKey) errors.push('Secret Access Key is required');
 	const regionError = validateRegion(settings.region);
 	if (regionError) errors.push(regionError);
 	return errors;
@@ -164,6 +166,7 @@ function isRetryableError(error: unknown, method: 'GET' | 'PUT' | 'HEAD' | 'DELE
 export class S3Provider {
 	private settings: S3SyncSettings;
 	private requestFn: RequestUrlFn;
+	private credentials: () => S3Credentials;
 	private timeoutMs: number;
 	private transferTimeoutMs: number;
 	private retryBaseDelayMs: number;
@@ -171,6 +174,7 @@ export class S3Provider {
 	constructor(settings: S3SyncSettings, options: S3ProviderOptions) {
 		this.settings = cloneSettings(settings);
 		this.requestFn = options.requestFn;
+		this.credentials = options.credentials;
 		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.transferTimeoutMs = options.transferTimeoutMs ?? options.timeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS;
 		this.retryBaseDelayMs = options.retryBaseDelayMs ?? RETRY_BASE_DELAY_MS;
@@ -187,7 +191,7 @@ export class S3Provider {
 
 	async testConnection(): Promise<string> {
 		const settings = this.settings;
-		const errors = validateConnectionSettings(settings);
+		const errors = validateConnectionSettings(settings, this.credentials());
 		if (errors.length > 0) {
 			throw new Error(`Configuration errors: ${errors.join(', ')}`);
 		}
@@ -406,6 +410,10 @@ export class S3Provider {
 	): Promise<HttpResponse> {
 		const region = this.settings.region || 'eu-central-1';
 		const { host, path } = this.buildEndpoint(key, region);
+		const { accessKeyId, secretAccessKey } = this.credentials();
+		if (!accessKeyId || !secretAccessKey) {
+			throw new Error('S3 access key ID or secret access key is not set.');
+		}
 
 		let lastError: unknown;
 		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -420,11 +428,7 @@ export class S3Provider {
 						body: options?.body,
 						payloadHash: options?.payloadHash,
 					},
-					{
-						accessKeyId: this.settings.accessKeyId,
-						secretAccessKey: this.settings.secretAccessKey,
-						region,
-					},
+					{ accessKeyId, secretAccessKey, region },
 				);
 
 				const params: HttpRequestParams = {

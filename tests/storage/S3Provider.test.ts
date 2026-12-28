@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { HttpRequestParams, HttpResponse, S3Provider } from '../../src/storage/S3Provider';
-import { DEFAULT_SETTINGS, S3SyncSettings } from '../../src/types';
+import { DEFAULT_SETTINGS, S3Credentials, S3SyncSettings } from '../../src/types';
 import { sha256, toHex } from '../../src/utils/sha256';
 
 function createSettings(overrides: Partial<S3SyncSettings> = {}): S3SyncSettings {
@@ -8,11 +8,11 @@ function createSettings(overrides: Partial<S3SyncSettings> = {}): S3SyncSettings
 		...DEFAULT_SETTINGS,
 		region: 'eu-central-1',
 		bucket: 'test-bucket',
-		accessKeyId: 'test-access-key',
-		secretAccessKey: 'test-secret-key',
 		...overrides,
 	};
 }
+
+const credentials = (): S3Credentials => ({ accessKeyId: 'test-access-key', secretAccessKey: 'test-secret-key' });
 
 function makeResponse(
 	status: number,
@@ -28,10 +28,21 @@ function makeResponse(
 }
 
 describe('S3Provider', () => {
+	it('refuses to send requests without credentials', async () => {
+		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>();
+		const provider = new S3Provider(createSettings(), {
+			requestFn,
+			credentials: () => ({ accessKeyId: '', secretAccessKey: '' }),
+		});
+
+		await expect(provider.listObjects()).rejects.toThrow('S3 access key ID or secret access key is not set.');
+		expect(requestFn).not.toHaveBeenCalled();
+	});
+
 	it('quotes If-Match ETags and passes metadata for conditional uploads', async () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { headers: { ETag: '"returned-etag"' } }));
-		const provider = new S3Provider(createSettings(), { requestFn });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn });
 
 		const etag = await provider.uploadFile('vault/test.md', new Uint8Array([1, 2, 3]), {
 			ifMatch: 'abc123',
@@ -52,7 +63,7 @@ describe('S3Provider', () => {
 	it('preserves already quoted conditional ETags and normalizes weak ETags', async () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { headers: { etag: 'W/"returned-etag"' } }));
-		const provider = new S3Provider(createSettings(), { requestFn });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn });
 
 		const etag = await provider.uploadFile('vault/test.md', new Uint8Array([1]), {
 			ifMatch: 'W/"abc123"',
@@ -67,7 +78,7 @@ describe('S3Provider', () => {
 		const payloadHash = toHex(await sha256(body));
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { headers: { ETag: '"etag-1"' } }));
-		const provider = new S3Provider(createSettings(), { requestFn });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn });
 
 		vi.useFakeTimers();
 		const digestSpy = vi.spyOn(crypto.subtle, 'digest');
@@ -105,7 +116,7 @@ describe('S3Provider', () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValueOnce(makeResponse(200, { text: page1 }))
 			.mockResolvedValueOnce(makeResponse(200, { text: page2 }));
-		const provider = new S3Provider(createSettings(), { requestFn });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn });
 
 		const objects = await provider.listObjects();
 
@@ -120,7 +131,7 @@ describe('S3Provider', () => {
 	it('passes If-Match for conditional deletes', async () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(204));
-		const provider = new S3Provider(createSettings(), { requestFn });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn });
 
 		await provider.deleteFile('vault/test.md', 'abc123');
 
@@ -132,7 +143,7 @@ describe('S3Provider', () => {
 	it('returns null on 404 for headObject and downloadFileWithMetadata', async () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(404, { text: '<Error><Code>NoSuchKey</Code><Message>Missing</Message></Error>' }));
-		const provider = new S3Provider(createSettings(), { requestFn });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn });
 
 		await expect(provider.headObject('missing.md')).resolves.toBeNull();
 		await expect(provider.downloadFileWithMetadata('missing.md')).resolves.toBeNull();
@@ -141,7 +152,7 @@ describe('S3Provider', () => {
 	it('uses path-style URLs for dotted bucket names', async () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200));
-		const provider = new S3Provider(createSettings({ bucket: 'my.dotted.bucket' }), { requestFn });
+		const provider = new S3Provider(createSettings({ bucket: 'my.dotted.bucket' }), { credentials, requestFn });
 
 		await provider.testConnection();
 
@@ -152,7 +163,7 @@ describe('S3Provider', () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValueOnce(makeResponse(503, { text: '<Error><Code>SlowDown</Code></Error>' }))
 			.mockResolvedValueOnce(makeResponse(200));
-		const provider = new S3Provider(createSettings(), { requestFn, retryBaseDelayMs: 1 });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn, retryBaseDelayMs: 1 });
 
 		await expect(provider.testConnection()).resolves.toBe('Connected successfully to test-bucket');
 		expect(requestFn).toHaveBeenCalledTimes(2);
@@ -161,7 +172,7 @@ describe('S3Provider', () => {
 	it('times out stalled requests instead of hanging forever', async () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockImplementation(() => new Promise(() => undefined));
-		const provider = new S3Provider(createSettings(), { requestFn, timeoutMs: 25, retryBaseDelayMs: 1 });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn, timeoutMs: 25, retryBaseDelayMs: 1 });
 
 		await expect(provider.headObject('stuck.md')).rejects.toThrow(/timed out/i);
 	});
@@ -169,7 +180,7 @@ describe('S3Provider', () => {
 	it('does not retry timed-out PUT uploads', async () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockImplementation(() => new Promise(() => undefined));
-		const provider = new S3Provider(createSettings(), { requestFn, transferTimeoutMs: 25, retryBaseDelayMs: 1 });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn, transferTimeoutMs: 25, retryBaseDelayMs: 1 });
 
 		await expect(provider.uploadFile('a.md', new Uint8Array([1]))).rejects.toThrow(/timed out/i);
 		expect(requestFn).toHaveBeenCalledTimes(1);
@@ -182,15 +193,15 @@ describe('S3Provider', () => {
 	])('rejects incomplete ListObjectsV2 XML (%s)', async (_label, xml) => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { text: xml }));
-		const provider = new S3Provider(createSettings(), { requestFn });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn });
 
 		await expect(provider.listObjects()).rejects.toThrow(/ListObjectsV2/i);
 	});
 
 	it('rejects invalid bucket and region hostname components', async () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>();
-		const badRegion = new S3Provider(createSettings({ region: 'eu-central-1.evil.com/#' }), { requestFn });
-		const badBucket = new S3Provider(createSettings({ bucket: 'bucket@evil.com' }), { requestFn });
+		const badRegion = new S3Provider(createSettings({ region: 'eu-central-1.evil.com/#' }), { credentials, requestFn });
+		const badBucket = new S3Provider(createSettings({ bucket: 'bucket@evil.com' }), { credentials, requestFn });
 
 		await expect(badRegion.listObjects()).rejects.toThrow(/Invalid AWS region/i);
 		await expect(badBucket.listObjects()).rejects.toThrow(/Invalid bucket name/i);
@@ -200,7 +211,7 @@ describe('S3Provider', () => {
 	it('uses amazonaws.com.cn for China regions', async () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200));
-		const provider = new S3Provider(createSettings({ region: 'cn-north-1' }), { requestFn });
+		const provider = new S3Provider(createSettings({ region: 'cn-north-1' }), { credentials, requestFn });
 
 		await provider.testConnection();
 
@@ -212,7 +223,7 @@ describe('S3Provider', () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValueOnce(makeResponse(200, { text: listXml }))
 			.mockResolvedValueOnce(makeResponse(200, { headers: { ETag: '"e2"' } }));
-		const provider = new S3Provider(createSettings({ prefix: '/notes/' }), { requestFn });
+		const provider = new S3Provider(createSettings({ prefix: '/notes/' }), { credentials, requestFn });
 
 		await provider.listObjects();
 		await provider.uploadFile('a.md', new Uint8Array([1]));
@@ -225,7 +236,7 @@ describe('S3Provider', () => {
 		const copyXml = '<CopyObjectResult><ETag>"copied-etag"</ETag></CopyObjectResult>';
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { text: copyXml }));
-		const provider = new S3Provider(createSettings({ prefix: 'vault' }), { requestFn });
+		const provider = new S3Provider(createSettings({ prefix: 'vault' }), { credentials, requestFn });
 
 		const etag = await provider.copyObject('old.md', 'new.md', {
 			copySourceIfMatch: 'src-etag',
@@ -248,7 +259,7 @@ describe('S3Provider', () => {
 		const errorXml = '<?xml version="1.0"?><Error><Code>InternalError</Code><Message>Copy failed</Message></Error>';
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValue(makeResponse(200, { text: errorXml }));
-		const provider = new S3Provider(createSettings(), { requestFn });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn });
 
 		await expect(provider.copyObject('old.md', 'new.md')).rejects.toThrow(/Copy failed/);
 	});
@@ -257,7 +268,7 @@ describe('S3Provider', () => {
 		const requestFn = vi.fn<(...args: [HttpRequestParams]) => Promise<HttpResponse>>()
 			.mockResolvedValueOnce(makeResponse(200, { text: '<CopyObjectResult></CopyObjectResult>' }))
 			.mockResolvedValueOnce(makeResponse(200, { text: '' }));
-		const provider = new S3Provider(createSettings(), { requestFn });
+		const provider = new S3Provider(createSettings(), { credentials, requestFn });
 
 		await expect(provider.copyObject('old.md', 'new.md')).rejects.toThrow(/missing ETag/i);
 		await expect(provider.copyObject('old.md', 'new.md')).rejects.toThrow(/CopyObject/i);

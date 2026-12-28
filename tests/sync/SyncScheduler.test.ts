@@ -63,6 +63,8 @@ describe('SyncScheduler', () => {
 	let clearIntervalSpy: MockInstance<typeof globalThis.clearInterval>;
 
 	beforeEach(() => {
+		// Obsidian's timers live on window; in Node it is the global object.
+		vi.stubGlobal('window', globalThis);
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
 		vi.clearAllMocks();
@@ -74,6 +76,7 @@ describe('SyncScheduler', () => {
 		setIntervalSpy.mockRestore();
 		clearIntervalSpy.mockRestore();
 		vi.useRealTimers();
+		vi.unstubAllGlobals();
 	});
 
 	describe('start and stop', () => {

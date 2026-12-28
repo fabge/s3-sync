@@ -4,7 +4,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
-import { S3SyncSettings } from '../src/types';
+import { S3Credentials, S3SyncSettings } from '../src/types';
 import { S3Provider } from '../src/storage/S3Provider';
 import { SyncJournal } from '../src/sync/SyncJournal';
 import { SyncEngine } from '../src/sync/SyncEngine';
@@ -31,8 +31,8 @@ Options:
 
 Configuration:
   Reads <vault>/.obsidian/plugins/s3-sync/data.json if present, then overrides
-  with S3_SYNC_* environment variables: S3_SYNC_REGION, S3_SYNC_BUCKET,
-  S3_SYNC_PREFIX, S3_SYNC_ACCESS_KEY_ID, S3_SYNC_SECRET_ACCESS_KEY.`;
+  the destination with S3_SYNC_REGION, S3_SYNC_BUCKET, and S3_SYNC_PREFIX.
+  Credentials come only from S3_SYNC_ACCESS_KEY_ID and S3_SYNC_SECRET_ACCESS_KEY.`;
 
 async function loadSettings(vaultRoot: string, configDir: string): Promise<S3SyncSettings> {
 	const dataPath = path.join(vaultRoot, configDir, 'plugins', 's3-sync', 'data.json');
@@ -54,8 +54,6 @@ async function loadSettings(vaultRoot: string, configDir: string): Promise<S3Syn
 		region: env.S3_SYNC_REGION ?? settings.region,
 		bucket: env.S3_SYNC_BUCKET ?? settings.bucket,
 		prefix: env.S3_SYNC_PREFIX ?? settings.prefix,
-		accessKeyId: env.S3_SYNC_ACCESS_KEY_ID ?? settings.accessKeyId,
-		secretAccessKey: env.S3_SYNC_SECRET_ACCESS_KEY ?? settings.secretAccessKey,
 	};
 }
 
@@ -141,7 +139,11 @@ async function main(): Promise<void> {
 	}
 	const settings = await loadSettings(vaultRoot, configDir);
 	const vault = createNodeVault(vaultRoot, configDir);
-	const s3Provider = new S3Provider(settings, { requestFn: fetchRequest });
+	const credentials: S3Credentials = {
+		accessKeyId: process.env.S3_SYNC_ACCESS_KEY_ID ?? '',
+		secretAccessKey: process.env.S3_SYNC_SECRET_ACCESS_KEY ?? '',
+	};
+	const s3Provider = new S3Provider(settings, { requestFn: fetchRequest, credentials: () => credentials });
 	const journal = new SyncJournal(vault);
 	const engine = new SyncEngine(vault, s3Provider, journal, settings);
 	const lockPath = path.join(vaultRoot, configDir, 'plugins', 's3-sync', 'sync.lock');

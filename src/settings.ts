@@ -1,6 +1,15 @@
-import { App, Notice, PluginSettingTab, Setting, TextAreaComponent, TextComponent } from 'obsidian';
+import {
+	App,
+	ButtonComponent,
+	Notice,
+	PluginSettingTab,
+	SecretComponent,
+	Setting,
+	TextAreaComponent,
+	TextComponent,
+} from 'obsidian';
 import type S3SyncPlugin from './main';
-import { SyncIntervalMinutes } from './types';
+import { ConnectionSettings, S3SyncSettings, SyncIntervalMinutes } from './types';
 import { validateHiddenPatterns } from './vault/hiddenPaths';
 
 const SYNC_INTERVAL_NAMES: Record<SyncIntervalMinutes, string> = {
@@ -12,8 +21,24 @@ const SYNC_INTERVAL_NAMES: Record<SyncIntervalMinutes, string> = {
 	30: '30 minutes',
 };
 
+function connectionOf(settings: S3SyncSettings): ConnectionSettings {
+	return {
+		region: settings.region,
+		bucket: settings.bucket,
+		prefix: settings.prefix,
+		accessKeyIdSecret: settings.accessKeyIdSecret,
+		secretAccessKeySecret: settings.secretAccessKeySecret,
+	};
+}
+
+function sameConnection(a: ConnectionSettings, b: ConnectionSettings): boolean {
+	return (Object.keys(a) as (keyof ConnectionSettings)[]).every((key) => a[key] === b[key]);
+}
+
 export class S3SyncSettingTab extends PluginSettingTab {
 	private pendingFlushers: (() => Promise<void>)[] = [];
+	/** Connection edits stay here until saved, so sync never runs against a half-edited destination. */
+	private connectionDraft: ConnectionSettings | null = null;
 
 	constructor(app: App, private plugin: S3SyncPlugin) {
 		super(app, plugin);
@@ -25,6 +50,7 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			console.error('[S3 Sync] Could not save settings:', error);
 			new Notice('Could not save settings.');
 		});
+		this.connectionDraft = null;
 		super.hide();
 	}
 
@@ -90,86 +116,104 @@ export class S3SyncSettingTab extends PluginSettingTab {
 		this.renderAdvancedSection(containerEl);
 	}
 
-	private bindTextSetting(
-		text: TextComponent,
-		key: 'region' | 'bucket' | 'prefix' | 'accessKeyId' | 'secretAccessKey',
-	): void {
-		text.setValue(this.plugin.settings[key]);
-		this.registerBlurSave(text, async () => {
-			const next = text.getValue().trim();
-			if (next === this.plugin.settings[key]) return;
-			this.plugin.settings[key] = next;
-			await this.plugin.saveSettings();
-		});
-	}
-
 	private renderConnectionSection(containerEl: HTMLElement): void {
 		new Setting(containerEl).setName('Connection').setHeading();
+
+		this.connectionDraft ??= connectionOf(this.plugin.settings);
+		const draft = this.connectionDraft;
+		const actions: ButtonComponent[] = [];
+		const refreshActions = (): void => {
+			const dirty = !sameConnection(draft, connectionOf(this.plugin.settings));
+			for (const button of actions) button.setDisabled(!dirty);
+		};
+		const bindText = (text: TextComponent, key: 'region' | 'bucket' | 'prefix'): void => {
+			text.setValue(draft[key]);
+			text.onChange((value) => {
+				draft[key] = value.trim();
+				refreshActions();
+			});
+		};
+		const bindSecret = (el: HTMLElement, key: 'accessKeyIdSecret' | 'secretAccessKeySecret'): SecretComponent =>
+			new SecretComponent(this.app, el).setValue(draft[key]).onChange((value) => {
+				draft[key] = value;
+				refreshActions();
+			});
 
 		new Setting(containerEl)
 			.setName('Region')
 			.setDesc('Region of the bucket, for example eu-central-1')
 			.addText((text) => {
-				// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal example value
 				text.setPlaceholder('eu-central-1');
-				this.bindTextSetting(text, 'region');
+				bindText(text, 'region');
 			});
 
 		new Setting(containerEl)
 			.setName('Bucket')
 			.setDesc('Name of your S3 bucket')
 			.addText((text) => {
-				// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal example value
 				text.setPlaceholder('bucket-name');
-				this.bindTextSetting(text, 'bucket');
+				bindText(text, 'bucket');
 			});
 
 		new Setting(containerEl)
 			.setName('Prefix')
 			.setDesc('Optional folder prefix inside the bucket (leave empty for bucket root)')
 			.addText((text) => {
-				// eslint-disable-next-line obsidianmd/ui/sentence-case -- literal example value
 				text.setPlaceholder('notes/');
-				this.bindTextSetting(text, 'prefix');
+				bindText(text, 'prefix');
 			});
 
 		new Setting(containerEl)
 			.setName('Access key ID')
-			.setDesc('Access key for the bucket')
-			.addText((text) => {
-				text.inputEl.type = 'password';
-				this.bindTextSetting(text, 'accessKeyId');
-			});
+			.setDesc('Keychain secret holding the access key ID')
+			.addComponent((el) => bindSecret(el, 'accessKeyIdSecret'));
 
 		new Setting(containerEl)
 			.setName('Secret access key')
-			.setDesc('Secret access key for the bucket')
-			.addText((text) => {
-				text.inputEl.type = 'password';
-				this.bindTextSetting(text, 'secretAccessKey');
-			});
+			.setDesc('Keychain secret holding the secret access key')
+			.addComponent((el) => bindSecret(el, 'secretAccessKeySecret'));
 
 		new Setting(containerEl)
 			.setName('Test connection')
-			.setDesc('Verify bucket access with the configured credentials')
+			.setDesc('Verify bucket access with the connection shown above, saved or not')
 			.addButton((button) => {
 				button.setButtonText('Test connection');
 				button.onClick(async () => {
-					await this.flushPendingFields();
-					const provider = this.plugin.getS3Provider();
-					if (!provider) {
-						new Notice('S3 provider is not initialized yet.');
-						return;
-					}
-
 					try {
-						const message = await provider.testConnection();
-						new Notice(message);
+						new Notice(await this.plugin.testConnection({ ...draft }));
 					} catch (error) {
 						new Notice(error instanceof Error ? error.message : 'Connection failed');
 					}
 				});
 			});
+
+		new Setting(containerEl)
+			.setName('Save connection')
+			.setDesc('Sync keeps using the saved connection until you save. Leaving settings discards unsaved changes.')
+			.addButton((button) => {
+				actions.push(button);
+				button.setButtonText('Discard');
+				button.onClick(() => {
+					this.connectionDraft = null;
+					this.display();
+				});
+			})
+			.addButton((button) => {
+				actions.push(button);
+				button.setCta();
+				button.setButtonText('Save connection');
+				button.onClick(async () => {
+					try {
+						await this.plugin.saveConnection({ ...draft });
+						refreshActions();
+						new Notice('Connection saved.');
+					} catch (error) {
+						new Notice(error instanceof Error ? error.message : 'Could not save the connection.');
+					}
+				});
+			});
+
+		refreshActions();
 	}
 
 	private renderSyncSection(containerEl: HTMLElement): void {

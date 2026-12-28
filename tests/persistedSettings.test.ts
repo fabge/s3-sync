@@ -19,4 +19,14 @@ describe('parsePersistedSettings', () => {
 		expect(settings.includeHiddenPaths).toEqual(['.claude/**']);
 		expect(warnings).toHaveLength(3);
 	});
+
+	it('drops unknown keys such as plaintext credentials', () => {
+		const { settings, warnings } = parsePersistedSettings(
+			{ bucket: 'my-bucket', secretAccessKey: 'plaintext' } as Partial<typeof DEFAULT_SETTINGS>,
+			'.obsidian',
+		);
+
+		expect(settings).toEqual({ ...DEFAULT_SETTINGS, bucket: 'my-bucket' });
+		expect(warnings).toEqual(['Dropped unknown setting "secretAccessKey".']);
+	});
 });

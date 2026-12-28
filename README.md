@@ -1,6 +1,6 @@
 # S3 Sync
 
-Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies.
+Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies. Requires Obsidian 1.11.5 or later.
 
 - **AWS S3 only** — no R2, RustFS, WebDAV, Dropbox, OneDrive, or other providers
 - **Sync only** — no snapshot backup system
@@ -11,12 +11,13 @@ Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies.
 - **Rename detection** — local renames use S3 `CopyObject` + conditional `DELETE` instead of re-uploading and do not trip the mass-modification guard
 - **Unicode NFC normalization** — normalizes macOS/iOS NFD paths to canonical NFC across local, journal, and S3 keys
 - **Protect-modify guard** — aborts sync when too large a share of already-synced files would change at once, until you confirm
+- **Keychain credentials** — AWS keys live in Obsidian's Keychain on each device, never in `data.json`
 
 ## Quick start
 
 1. Open **Settings → S3 Sync**.
-2. Enter your **AWS region**, **bucket** (and optional **prefix**), **access key ID**, and **secret access key**.
-3. Click **Test connection**.
+2. Enter your **AWS region**, **bucket** (and optional **prefix**), then select or create Keychain secrets for the **access key ID** and **secret access key**.
+3. Click **Test connection**, then **Save connection**.
 4. Enable sync, **Auto-sync**, and optionally **Sync on startup**.
 5. Review **Exclude patterns** if there are folders (such as `tmp/**`) you do not want to sync.
 
@@ -27,9 +28,10 @@ Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies.
 | **Region** | AWS region for the bucket, for example `eu-central-1`. |
 | **Bucket** | Name of the S3 bucket that stores the synced vault. |
 | **Prefix** | Optional folder prefix inside the bucket (empty syncs at bucket root). |
-| **Access key ID** | AWS access key used for S3 requests. |
-| **Secret access key** | AWS secret access key used for S3 requests. |
-| **Test connection** | Verifies credentials and bucket access with a lightweight S3 request. |
+| **Access key ID** | Keychain secret holding the AWS access key ID. |
+| **Secret access key** | Keychain secret holding the AWS secret access key. |
+| **Test connection** | Verifies credentials and bucket access for the connection shown, saved or not. |
+| **Save connection** | Applies the connection fields above. Sync keeps using the saved connection until you save, and leaving settings or **Discard** drops unsaved edits. |
 | **Enable sync** | Master switch for bi-directional vault sync. |
 | **Auto-sync** | Syncs automatically after edits (10s debounce), when returning to Obsidian, and on a periodic fallback interval. |
 | **Sync interval** | Fallback interval for auto-sync: 1, 2, 5, 10, 15, or 30 minutes. |
@@ -68,7 +70,7 @@ node dist/s3-sync-cli.mjs conflicts --vault ~/notes
 node dist/s3-sync-cli.mjs resolve remote --vault ~/notes
 ```
 
-Credentials are read from `<vault>/.obsidian/plugins/s3-sync/data.json` and can be overridden with `S3_SYNC_REGION`, `S3_SYNC_BUCKET`, `S3_SYNC_PREFIX`, `S3_SYNC_ACCESS_KEY_ID`, and `S3_SYNC_SECRET_ACCESS_KEY` (ambient `AWS_*` shell variables are ignored). The CLI refuses directories without an `.obsidian` folder unless `--init` is passed, and aborts on symlinks rather than treating them as deleted. A lockfile at `.obsidian/plugins/s3-sync/sync.lock` prevents overlapping CLI runs. Pass `--force` to `sync` to exceed the changed-files threshold once. Exit codes: `0` clean sync, `2` unresolved conflicts, `1` error.
+Settings are read from `<vault>/.obsidian/plugins/s3-sync/data.json`, and the destination can be overridden with `S3_SYNC_REGION`, `S3_SYNC_BUCKET`, and `S3_SYNC_PREFIX`. Credentials come only from `S3_SYNC_ACCESS_KEY_ID` and `S3_SYNC_SECRET_ACCESS_KEY` (ambient `AWS_*` shell variables are ignored). The CLI refuses directories without an `.obsidian` folder unless `--init` is passed, and aborts on symlinks rather than treating them as deleted. A lockfile at `.obsidian/plugins/s3-sync/sync.lock` prevents overlapping CLI runs. Pass `--force` to `sync` to exceed the changed-files threshold once. Exit codes: `0` clean sync, `2` unresolved conflicts, `1` error.
 
 ## Commands
 

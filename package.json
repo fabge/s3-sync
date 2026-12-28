@@ -26,8 +26,8 @@
 	"devDependencies": {
 		"@types/node": "^22.20.8",
 		"esbuild": "0.28.2",
-		"eslint-plugin-obsidianmd": "0.1.9",
-		"obsidian": "^1.7.2",
+		"eslint-plugin-obsidianmd": "^0.6.0",
+		"obsidian": "^1.11.4",
 		"typescript": "^5.8.3",
 		"vitest": "^5.1.2"
 	}

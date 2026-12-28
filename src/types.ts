@@ -7,8 +7,9 @@ export interface S3SyncSettings {
 	bucket: string;
 	/** Optional S3 key prefix (e.g. `notes/`). Empty syncs at bucket root. */
 	prefix: string;
-	accessKeyId: string;
-	secretAccessKey: string;
+	/** Obsidian Keychain secret IDs; the credential values never touch data.json. */
+	accessKeyIdSecret: string;
+	secretAccessKeySecret: string;
 	syncEnabled: boolean;
 	autoSyncEnabled: boolean;
 	syncIntervalMinutes: SyncIntervalMinutes;
@@ -27,8 +28,8 @@ export const DEFAULT_SETTINGS: S3SyncSettings = {
 	region: 'eu-central-1',
 	bucket: '',
 	prefix: '',
-	accessKeyId: '',
-	secretAccessKey: '',
+	accessKeyIdSecret: '',
+	secretAccessKeySecret: '',
 	syncEnabled: false,
 	autoSyncEnabled: false,
 	syncIntervalMinutes: 5,
@@ -37,6 +38,16 @@ export const DEFAULT_SETTINGS: S3SyncSettings = {
 	includeHiddenPaths: [],
 	protectModifyPercentage: 50,
 };
+
+export type ConnectionSettings = Pick<
+	S3SyncSettings,
+	'region' | 'bucket' | 'prefix' | 'accessKeyIdSecret' | 'secretAccessKeySecret'
+>;
+
+export interface S3Credentials {
+	accessKeyId: string;
+	secretAccessKey: string;
+}
 
 export function cloneSettings(settings: S3SyncSettings): S3SyncSettings {
 	return {
