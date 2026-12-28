@@ -2,10 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import type { SettingDefinitionItem, SettingDefinitionRender } from 'obsidian';
 import type S3SyncPlugin from '../src/main';
 import { S3SyncSettingTab } from '../src/settings';
-import { ConnectionSettings, DEFAULT_SETTINGS } from '../src/types';
+import { ConflictRecord, ConnectionSettings, DEFAULT_SETTINGS } from '../src/types';
 import { App, ButtonComponent, PluginSettingTab, Setting, TextComponent } from './__mocks__/obsidian';
 
-function createTab() {
+function createTab(conflicts: ConflictRecord[] = []) {
 	let saved: ConnectionSettings = {
 		region: DEFAULT_SETTINGS.region,
 		bucket: 'saved-bucket',
@@ -21,6 +21,8 @@ function createTab() {
 		}),
 		testConnection: vi.fn(async () => 'Connected'),
 		saveSettings: vi.fn(async () => true),
+		getConflicts: () => conflicts,
+		resolveConflict: vi.fn(async () => {}),
 	};
 	const tab = new S3SyncSettingTab(new App() as never, plugin as unknown as S3SyncPlugin);
 	return { tab, plugin, saved: () => saved, updates: () => (tab as unknown as PluginSettingTab).updates };
@@ -78,6 +80,24 @@ describe('S3SyncSettingTab connection', () => {
 		await tab.setControlValue('bucket', 'draft-bucket');
 		tab.hide();
 		expect(tab.getControlValue('bucket')).toBe('saved-bucket');
+	});
+});
+
+describe('S3SyncSettingTab conflicts', () => {
+	it('hides the conflicts list when there are none', () => {
+		const [list] = createTab().tab.getSettingDefinitions();
+		expect(list).toEqual(expect.objectContaining({ heading: 'Conflicts', visible: false }));
+	});
+
+	it('resolves a listed conflict with the chosen version', async () => {
+		const { tab, plugin } = createTab([{ path: 'a.md', mode: 'both' }, { path: 'b.md', mode: 'local-only' }]);
+		const [list] = tab.getSettingDefinitions();
+		expect(list).toEqual(expect.objectContaining({ visible: true }));
+
+		const [, keepRemote] = render(tab, 'b.md') as ButtonComponent[];
+		await keepRemote?.click();
+
+		expect(plugin.resolveConflict).toHaveBeenCalledWith('b.md', 'remote');
 	});
 });
 

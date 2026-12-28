@@ -1,6 +1,7 @@
 import { ConfirmationModal, Notice, Platform, Plugin, requestUrl, TAbstractFile } from 'obsidian';
 import {
 	ConflictRecord,
+	ConflictResolutionChoice,
 	ConnectionSettings,
 	S3Credentials,
 	S3SyncSettings,
@@ -17,7 +18,6 @@ import { createObsidianVault } from './vault/ObsidianVault';
 import { isInSyncScope } from './vault/hiddenPaths';
 import { SyncEngine } from './sync/SyncEngine';
 import { SyncScheduler, SyncTriggerSource } from './sync/SyncScheduler';
-import { ConflictResolutionChoice, SyncConflictModal } from './sync/SyncConflictModal';
 import { normalizePath } from './utils/paths';
 
 interface ObsidianSettingsApi {
@@ -40,7 +40,7 @@ export default class S3SyncPlugin extends Plugin {
 	private s3Provider: S3Provider | null = null;
 	private statusBar: StatusBar | null = null;
 	private progressNotice: Notice | null = null;
-	private conflictModal: SyncConflictModal | null = null;
+	private settingTab: S3SyncSettingTab | null = null;
 	private lastConflicts: ConflictRecord[] = [];
 	private syncJournal: SyncJournal | null = null;
 	private syncEngine: SyncEngine | null = null;
@@ -56,20 +56,9 @@ export default class S3SyncPlugin extends Plugin {
 			requestFn: requestUrl,
 			credentials: () => this.readCredentials(),
 		});
-		this.conflictModal = new SyncConflictModal(
-			this.app,
-			() => {
-				void this.triggerManualSync();
-			},
-			(path, choice) => this.resolveConflict(path, choice),
-			(choice) => {
-				void this.resolveAllConflicts(choice);
-			},
-		);
-
 		const openConflictsOrSync = (): void => {
 			if (this.lastConflicts.length > 0) {
-				this.conflictModal?.openFor(this.lastConflicts);
+				this.openSettings();
 				return;
 			}
 			void this.triggerManualSync();
@@ -119,7 +108,7 @@ export default class S3SyncPlugin extends Plugin {
 				this.dismissProgressNotice();
 				const abortedBeforeExecution = result.errors.some((error) => !error.recoverable);
 				if (!abortedBeforeExecution) {
-					this.lastConflicts = result.conflicts;
+					this.setConflicts(result.conflicts);
 				}
 				const status = result.errors.length > 0
 					? 'error'
@@ -142,7 +131,8 @@ export default class S3SyncPlugin extends Plugin {
 		});
 
 		this.updateStatusBarFromSettings();
-		this.addSettingTab(new S3SyncSettingTab(this.app, this));
+		this.settingTab = new S3SyncSettingTab(this.app, this);
+		this.addSettingTab(this.settingTab);
 
 		// On mobile there is no status bar, so tapping the ribbon icon opens
 		// unresolved conflicts when any exist, matching desktop status bar behavior.
@@ -159,23 +149,19 @@ export default class S3SyncPlugin extends Plugin {
 			name: 'Show conflicts',
 			callback: async () => {
 				if (this.syncJournal) {
-					this.lastConflicts = await this.syncJournal.getAllConflicts();
+					this.setConflicts(await this.syncJournal.getAllConflicts());
 				}
 				if (this.lastConflicts.length === 0) {
 					new Notice('No unresolved S3 sync conflicts.');
 					return;
 				}
-				this.conflictModal?.openFor(this.lastConflicts);
+				this.openSettings();
 			},
 		});
 		this.addCommand({
 			id: 'open-settings',
 			name: 'Open settings',
-			callback: () => {
-				const settings = (this.app as unknown as { setting: ObsidianSettingsApi }).setting;
-				settings.open();
-				settings.openTabById(this.manifest.id);
-			},
+			callback: () => this.openSettings(),
 		});
 
 		// Never register vault/DOM auto-sync triggers or start timers before Obsidian
@@ -200,8 +186,6 @@ export default class S3SyncPlugin extends Plugin {
 		this.s3Provider = null;
 		this.statusBar?.destroy();
 		this.statusBar = null;
-		this.conflictModal?.close();
-		this.conflictModal = null;
 	}
 
 	private registerAutoSyncTriggers(): void {
@@ -387,38 +371,46 @@ export default class S3SyncPlugin extends Plugin {
 		);
 	}
 
-	/** Resolves one conflict and returns those that remain. */
-	async resolveConflict(path: string, choice: ConflictResolutionChoice): Promise<ConflictRecord[]> {
-		if (!this.syncEngine) {
+	getConflicts(): ConflictRecord[] {
+		return this.lastConflicts;
+	}
+
+	private setConflicts(conflicts: ConflictRecord[]): void {
+		this.lastConflicts = conflicts;
+		this.updateStatusBarFromSettings();
+		this.settingTab?.update();
+	}
+
+	private openSettings(): void {
+		const settings = (this.app as unknown as { setting: ObsidianSettingsApi }).setting;
+		settings.open();
+		settings.openTabById(this.manifest.id);
+	}
+
+	async resolveConflict(path: string, choice: ConflictResolutionChoice): Promise<void> {
+		if (!this.syncEngine || !this.syncJournal) {
 			new Notice('Sync engine is not initialized yet.');
-			return this.lastConflicts;
+			return;
 		}
 
 		try {
 			const resolved = await this.syncEngine.resolveConflict(path, choice);
-			this.lastConflicts = this.syncJournal
-				? await this.syncJournal.getAllConflicts()
-				: [];
-			this.updateStatusBarFromSettings();
 			new Notice(resolved ? `Resolved ${path} keeping ${choice}.` : `${path} is no longer in conflict.`);
 		} catch (error) {
 			new Notice(error instanceof Error ? error.message : 'Failed to resolve conflict.');
 		}
-		return this.lastConflicts;
+		this.setConflicts(await this.syncJournal.getAllConflicts());
 	}
 
 	async resolveAllConflicts(choice: ConflictResolutionChoice): Promise<void> {
-		if (!this.syncEngine) {
+		if (!this.syncEngine || !this.syncJournal) {
 			new Notice('Sync engine is not initialized yet.');
 			return;
 		}
 
 		try {
 			const count = await this.syncEngine.resolveAllConflicts(choice);
-			this.lastConflicts = this.syncJournal
-				? await this.syncJournal.getAllConflicts()
-				: [];
-			this.updateStatusBarFromSettings();
+			this.setConflicts(await this.syncJournal.getAllConflicts());
 			new Notice(`Resolved ${count} conflict(s) keeping ${choice}. Syncing…`);
 			await this.triggerManualSync();
 		} catch (error) {
@@ -432,8 +424,7 @@ export default class S3SyncPlugin extends Plugin {
 		}
 
 		await this.syncEngine.resetJournalForCurrentDestination();
-		this.lastConflicts = [];
-		this.updateStatusBarFromSettings();
+		this.setConflicts([]);
 	}
 
 	async triggerManualSync(): Promise<void> {

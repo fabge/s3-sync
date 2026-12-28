@@ -57,7 +57,7 @@ When both sides diverge in incompatible ways:
 
 If `REMOTE_<filename>` is already taken, the copy is named `REMOTE_2_<filename>` and so on.
 
-Open the conflict modal from the status bar (desktop), the ribbon icon (mobile or desktop when conflicts exist), or the **Show conflicts** command. You can resolve conflicts individually (**Keep local** / **Keep remote**) or in bulk (two-click confirmation). Deleting `REMOTE_<filename>` manually resolves a `both` conflict in favor of the local file unless the remote copy changed again in the meantime, in which case a fresh conflict is raised instead of overwriting the newer remote edit.
+Unresolved conflicts are listed at the top of **Settings → S3 Sync**, which the status bar (desktop), the ribbon icon, and the **Show conflicts** command open while conflicts exist. Resolve them individually (**Keep local** / **Keep remote**) or all at once after a confirmation. Deleting `REMOTE_<filename>` manually resolves a `both` conflict in favor of the local file unless the remote copy changed again in the meantime, in which case a fresh conflict is raised instead of overwriting the newer remote edit.
 
 ## Headless CLI (Linux / macOS)
 

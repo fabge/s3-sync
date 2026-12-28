@@ -1,6 +1,6 @@
-import { App, ButtonComponent, Notice, PluginSettingTab, SettingDefinitionItem } from 'obsidian';
+import { App, ButtonComponent, ConfirmationModal, Notice, PluginSettingTab, Setting, SettingDefinitionItem } from 'obsidian';
 import type S3SyncPlugin from './main';
-import { ConnectionSettings, S3SyncSettings } from './types';
+import { ConflictMode, ConflictResolutionChoice, ConnectionSettings, S3SyncSettings } from './types';
 import { validateHiddenPatterns } from './vault/hiddenPaths';
 
 const SYNC_INTERVAL_OPTIONS: Record<string, string> = {
@@ -10,6 +10,12 @@ const SYNC_INTERVAL_OPTIONS: Record<string, string> = {
 	10: '10 minutes',
 	15: '15 minutes',
 	30: '30 minutes',
+};
+
+const CONFLICT_MODES: Record<ConflictMode, string> = {
+	both: 'Both edited. The remote copy is saved beside your file as REMOTE_<name>.',
+	'local-only': 'Edited locally, deleted remotely',
+	'remote-only': 'Deleted locally, edited remotely. The remote copy is saved as REMOTE_<name>.',
 };
 
 const CONNECTION_KEYS = new Set(['region', 'bucket', 'prefix', 'accessKeyId', 'secretAccessKey']);
@@ -76,10 +82,60 @@ export class S3SyncSettingTab extends PluginSettingTab {
 		if (!(await this.plugin.saveSettings())) this.update();
 	}
 
+	private confirmResolveAll(choice: ConflictResolutionChoice): void {
+		new ConfirmationModal(this.app)
+			.setTitle(`Keep all ${choice}?`)
+			.setContent(choice === 'local'
+				? 'Every conflicted file keeps its local version, and the next sync uploads it.'
+				: 'Every conflicted file takes its remote version, including remote deletions.')
+			.addButton((button) => button
+				.setButtonText(`Keep all ${choice}`)
+				.setDestructive()
+				.onClick(() => this.plugin.resolveAllConflicts(choice)))
+			.addCancelButton()
+			.open();
+	}
+
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		const syncEnabled = (): boolean => this.plugin.settings.syncEnabled;
+		const conflicts = this.plugin.getConflicts();
 
 		return [
+			{
+				type: 'list',
+				heading: 'Conflicts',
+				visible: conflicts.length > 0,
+				items: [
+					...conflicts.map((conflict) => ({
+						id: conflict.path,
+						name: conflict.path,
+						desc: CONFLICT_MODES[conflict.mode],
+						render: (setting: Setting) => {
+							setting
+								.addButton((button) => button
+									.setButtonText('Keep local')
+									.onClick(() => this.plugin.resolveConflict(conflict.path, 'local')))
+								.addButton((button) => button
+									.setButtonText('Keep remote')
+									.onClick(() => this.plugin.resolveConflict(conflict.path, 'remote')));
+						},
+					})),
+					{
+						name: 'Resolve all',
+						desc: 'Your local files were left in place until you choose.',
+						searchable: false,
+						render: (setting: Setting) => {
+							setting
+								.addButton((button) => button
+									.setButtonText('Keep all local')
+									.onClick(() => this.confirmResolveAll('local')))
+								.addButton((button) => button
+									.setButtonText('Keep all remote')
+									.onClick(() => this.confirmResolveAll('remote')));
+						},
+					},
+				],
+			},
 			{
 				type: 'group',
 				heading: 'Connection',

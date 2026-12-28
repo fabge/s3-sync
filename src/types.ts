@@ -63,6 +63,8 @@ export type SyncAction =
 
 export type ConflictMode = 'both' | 'local-only' | 'remote-only';
 
+export type ConflictResolutionChoice = 'local' | 'remote';
+
 export interface SyncStateRecord {
 	/** Canonical NFC vault-relative path. */
 	path: string;
