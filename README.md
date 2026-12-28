@@ -16,7 +16,7 @@ Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies. Requires
 ## Quick start
 
 1. Open **Settings → S3 Sync**.
-2. Enter your **AWS region**, **bucket** (and optional **prefix**), then select or create Keychain secrets for the **access key ID** and **secret access key**.
+2. Enter your **AWS region**, **bucket** (and optional **prefix**), **access key ID**, and **secret access key**.
 3. Click **Test connection**, then **Save connection**.
 4. Enable sync, **Auto-sync**, and optionally **Sync on startup**.
 5. Review **Exclude patterns** if there are folders (such as `tmp/**`) you do not want to sync.
@@ -28,8 +28,8 @@ Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies. Requires
 | **Region** | AWS region for the bucket, for example `eu-central-1`. |
 | **Bucket** | Name of the S3 bucket that stores the synced vault. |
 | **Prefix** | Optional folder prefix inside the bucket (empty syncs at bucket root). |
-| **Access key ID** | Keychain secret holding the AWS access key ID. |
-| **Secret access key** | Keychain secret holding the AWS secret access key. |
+| **Access key ID** | AWS access key ID, stored in Obsidian's Keychain on this device. |
+| **Secret access key** | AWS secret access key, stored in Obsidian's Keychain on this device. |
 | **Test connection** | Verifies credentials and bucket access for the connection shown, saved or not. |
 | **Save connection** | Applies the connection fields above. Sync keeps using the saved connection until you save, and leaving settings or **Discard** drops unsaved edits. |
 | **Enable sync** | Master switch for bi-directional vault sync. |

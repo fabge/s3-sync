@@ -13,9 +13,32 @@ describe('S3SyncPlugin.saveConnection', () => {
 			region: 'eu-central-1',
 			bucket: 'new-bucket',
 			prefix: '',
-			accessKeyIdSecret: '',
-			secretAccessKeySecret: '',
+			accessKeyId: 'new-id',
+			secretAccessKey: 'new-secret',
 		})).rejects.toThrow('Wait for the current sync to finish');
-		expect(plugin.settings.bucket).toBe('saved-bucket');
+		expect(plugin.getConnection()).toEqual({
+			region: DEFAULT_SETTINGS.region,
+			bucket: 'saved-bucket',
+			prefix: '',
+			accessKeyId: '',
+			secretAccessKey: '',
+		});
+	});
+
+	it('stores credentials in the Keychain and only the destination in settings', async () => {
+		const plugin = new S3SyncPlugin(new App() as never, { id: 's3-sync' } as never);
+		plugin.settings = { ...DEFAULT_SETTINGS };
+		const connection = {
+			region: 'eu-west-1',
+			bucket: 'new-bucket',
+			prefix: 'notes/',
+			accessKeyId: 'new-id',
+			secretAccessKey: 'new-secret',
+		};
+
+		await plugin.saveConnection(connection);
+
+		expect(plugin.getConnection()).toEqual(connection);
+		expect(JSON.stringify(await plugin.loadData())).not.toContain('new-secret');
 	});
 });

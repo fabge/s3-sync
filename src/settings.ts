@@ -3,13 +3,12 @@ import {
 	ButtonComponent,
 	Notice,
 	PluginSettingTab,
-	SecretComponent,
 	Setting,
 	TextAreaComponent,
 	TextComponent,
 } from 'obsidian';
 import type S3SyncPlugin from './main';
-import { ConnectionSettings, S3SyncSettings, SyncIntervalMinutes } from './types';
+import { ConnectionSettings, SyncIntervalMinutes } from './types';
 import { validateHiddenPatterns } from './vault/hiddenPaths';
 
 const SYNC_INTERVAL_NAMES: Record<SyncIntervalMinutes, string> = {
@@ -20,16 +19,6 @@ const SYNC_INTERVAL_NAMES: Record<SyncIntervalMinutes, string> = {
 	15: '15 minutes',
 	30: '30 minutes',
 };
-
-function connectionOf(settings: S3SyncSettings): ConnectionSettings {
-	return {
-		region: settings.region,
-		bucket: settings.bucket,
-		prefix: settings.prefix,
-		accessKeyIdSecret: settings.accessKeyIdSecret,
-		secretAccessKeySecret: settings.secretAccessKeySecret,
-	};
-}
 
 function sameConnection(a: ConnectionSettings, b: ConnectionSettings): boolean {
 	return (Object.keys(a) as (keyof ConnectionSettings)[]).every((key) => a[key] === b[key]);
@@ -119,25 +108,20 @@ export class S3SyncSettingTab extends PluginSettingTab {
 	private renderConnectionSection(containerEl: HTMLElement): void {
 		new Setting(containerEl).setName('Connection').setHeading();
 
-		this.connectionDraft ??= connectionOf(this.plugin.settings);
+		this.connectionDraft ??= this.plugin.getConnection();
 		const draft = this.connectionDraft;
 		const actions: ButtonComponent[] = [];
 		const refreshActions = (): void => {
-			const dirty = !sameConnection(draft, connectionOf(this.plugin.settings));
+			const dirty = !sameConnection(draft, this.plugin.getConnection());
 			for (const button of actions) button.setDisabled(!dirty);
 		};
-		const bindText = (text: TextComponent, key: 'region' | 'bucket' | 'prefix'): void => {
+		const bindText = (text: TextComponent, key: keyof ConnectionSettings): void => {
 			text.setValue(draft[key]);
 			text.onChange((value) => {
 				draft[key] = value.trim();
 				refreshActions();
 			});
 		};
-		const bindSecret = (el: HTMLElement, key: 'accessKeyIdSecret' | 'secretAccessKeySecret'): SecretComponent =>
-			new SecretComponent(this.app, el).setValue(draft[key]).onChange((value) => {
-				draft[key] = value;
-				refreshActions();
-			});
 
 		new Setting(containerEl)
 			.setName('Region')
@@ -165,13 +149,19 @@ export class S3SyncSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Access key ID')
-			.setDesc('Keychain secret holding the access key ID')
-			.addComponent((el) => bindSecret(el, 'accessKeyIdSecret'));
+			.setDesc('Stored in Obsidian\'s Keychain on this device')
+			.addText((text) => {
+				text.inputEl.type = 'password';
+				bindText(text, 'accessKeyId');
+			});
 
 		new Setting(containerEl)
 			.setName('Secret access key')
-			.setDesc('Keychain secret holding the secret access key')
-			.addComponent((el) => bindSecret(el, 'secretAccessKeySecret'));
+			.setDesc('Stored in Obsidian\'s Keychain on this device')
+			.addText((text) => {
+				text.inputEl.type = 'password';
+				bindText(text, 'secretAccessKey');
+			});
 
 		new Setting(containerEl)
 			.setName('Test connection')

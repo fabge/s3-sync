@@ -26,6 +26,10 @@ interface ObsidianSettingsApi {
 	openTabById: (id: string) => void;
 }
 
+/** Keychain is per device and only this plugin uses these, so the IDs are fixed. */
+const ACCESS_KEY_ID_SECRET = 's3-sync-access-key-id';
+const SECRET_ACCESS_KEY_SECRET = 's3-sync-secret-access-key';
+
 function formatProgressMessage(progress: SyncProgress): string {
 	const verb = progress.phase === 'scanning' ? 'Scanning' : 'Syncing';
 	return `${verb} ${progress.completed}/${progress.total}…`;
@@ -51,7 +55,7 @@ export default class S3SyncPlugin extends Plugin {
 		const vault = createObsidianVault(this.app, this.manifest.id);
 		this.s3Provider = new S3Provider(this.settings, {
 			requestFn: requestUrl,
-			credentials: () => this.readCredentials(this.settings),
+			credentials: () => this.readCredentials(),
 		});
 		this.conflictModal = new SyncConflictModal(
 			this.app,
@@ -449,25 +453,33 @@ export default class S3SyncPlugin extends Plugin {
 		if (this.syncEngine?.isInProgress()) {
 			throw new Error('Wait for the current sync to finish before saving the connection.');
 		}
-		Object.assign(this.settings, connection);
+		const { accessKeyId, secretAccessKey, ...destination } = connection;
+		this.app.secretStorage.setSecret(ACCESS_KEY_ID_SECRET, accessKeyId);
+		this.app.secretStorage.setSecret(SECRET_ACCESS_KEY_SECRET, secretAccessKey);
+		Object.assign(this.settings, destination);
 		await this.saveSettings();
 		this.onSettingsChanged();
 	}
 
+	getConnection(): ConnectionSettings {
+		const { region, bucket, prefix } = this.settings;
+		return { region, bucket, prefix, ...this.readCredentials() };
+	}
+
 	/** Tests a connection without applying it, so unsaved edits never reach the sync engine. */
 	async testConnection(connection: ConnectionSettings): Promise<string> {
+		const { accessKeyId, secretAccessKey } = connection;
 		const provider = new S3Provider({ ...this.settings, ...connection }, {
 			requestFn: requestUrl,
-			credentials: () => this.readCredentials(connection),
+			credentials: () => ({ accessKeyId, secretAccessKey }),
 		});
 		return await provider.testConnection();
 	}
 
-	private readCredentials(connection: ConnectionSettings): S3Credentials {
-		const read = (id: string): string => (id ? this.app.secretStorage.getSecret(id) ?? '' : '');
+	private readCredentials(): S3Credentials {
 		return {
-			accessKeyId: read(connection.accessKeyIdSecret),
-			secretAccessKey: read(connection.secretAccessKeySecret),
+			accessKeyId: this.app.secretStorage.getSecret(ACCESS_KEY_ID_SECRET) ?? '',
+			secretAccessKey: this.app.secretStorage.getSecret(SECRET_ACCESS_KEY_SECRET) ?? '',
 		};
 	}
 }

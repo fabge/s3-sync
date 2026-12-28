@@ -181,12 +181,6 @@ export class DropdownComponent extends ValueComponent<string> {
 	}
 }
 
-export class SecretComponent extends ValueComponent<string> {
-	constructor(_app: App, _containerEl: HTMLElement) {
-		super();
-	}
-}
-
 export class ButtonComponent {
 	disabled = false;
 	text = '';
@@ -277,10 +271,6 @@ export class Setting {
 		return this.add(new ButtonComponent(), cb);
 	}
 
-	addComponent<T>(cb: (el: HTMLElement) => T): this {
-		this.components.push(cb(fakeElement()));
-		return this;
-	}
 }
 
 export class PluginSettingTab {
