@@ -134,50 +134,25 @@ export class Plugin {
 	}
 }
 
-const fakeElement = (): HTMLElement => ({ empty() {}, addClass() {} }) as unknown as HTMLElement;
+export class TextComponent {
+	value = '';
+	inputEl = { type: 'text' };
+	private changeHandler: ((value: string) => unknown) | null = null;
 
-type Callback<T> = (value: T) => unknown;
-
-class ValueComponent<T> {
-	value!: T;
-	private changeHandler: Callback<T> | null = null;
-
-	setValue(value: T): this {
+	setValue(value: string): this {
 		this.value = value;
 		return this;
 	}
 
-	getValue(): T {
-		return this.value;
-	}
-
-	onChange(cb: Callback<T>): this {
+	onChange(cb: (value: string) => unknown): this {
 		this.changeHandler = cb;
 		return this;
 	}
 
 	/** Simulates a user edit. */
-	async change(value: T): Promise<void> {
+	async change(value: string): Promise<void> {
 		this.value = value;
 		await this.changeHandler?.(value);
-	}
-}
-
-export class TextComponent extends ValueComponent<string> {
-	inputEl = { type: 'text', rows: 0, addEventListener() {} };
-
-	setPlaceholder(): this {
-		return this;
-	}
-}
-
-export class TextAreaComponent extends TextComponent {}
-
-export class ToggleComponent extends ValueComponent<boolean> {}
-
-export class DropdownComponent extends ValueComponent<string> {
-	addOption(): this {
-		return this;
 	}
 }
 
@@ -195,7 +170,7 @@ export class ButtonComponent {
 		return this;
 	}
 
-	setWarning(): this {
+	setDestructive(): this {
 		return this;
 	}
 
@@ -214,36 +189,10 @@ export class ButtonComponent {
 	}
 }
 
-/** Records every rendered setting so tests can drive controls by setting name. */
 export class Setting {
-	static rendered: Setting[] = [];
-
-	name = '';
 	components: unknown[] = [];
 
-	constructor(_containerEl: HTMLElement) {
-		Setting.rendered.push(this);
-	}
-
-	static named(name: string): Setting {
-		const matches = Setting.rendered.filter((setting) => setting.name === name);
-		const setting = matches[matches.length - 1];
-		if (!setting) throw new Error(`No setting named "${name}"`);
-		return setting;
-	}
-
-	setName(name: string): this {
-		this.name = name;
-		return this;
-	}
-
-	setDesc(): this {
-		return this;
-	}
-
-	setHeading(): this {
-		return this;
-	}
+	constructor(_containerEl: HTMLElement) {}
 
 	private add<T>(component: T, cb: (component: T) => unknown): this {
 		this.components.push(component);
@@ -255,28 +204,21 @@ export class Setting {
 		return this.add(new TextComponent(), cb);
 	}
 
-	addTextArea(cb: (component: TextAreaComponent) => unknown): this {
-		return this.add(new TextAreaComponent(), cb);
-	}
-
-	addToggle(cb: (component: ToggleComponent) => unknown): this {
-		return this.add(new ToggleComponent(), cb);
-	}
-
-	addDropdown(cb: (component: DropdownComponent) => unknown): this {
-		return this.add(new DropdownComponent(), cb);
-	}
-
 	addButton(cb: (component: ButtonComponent) => unknown): this {
 		return this.add(new ButtonComponent(), cb);
 	}
-
 }
 
 export class PluginSettingTab {
-	containerEl = fakeElement();
+	updates = 0;
 
 	constructor(public app: App, _plugin: unknown) {}
 
+	update(): void {
+		this.updates++;
+	}
+
 	hide(): void {}
 }
+
+export class ConfirmationModal extends Modal {}

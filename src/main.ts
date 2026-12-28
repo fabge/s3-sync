@@ -1,4 +1,4 @@
-import { Notice, Platform, Plugin, requestUrl, TAbstractFile } from 'obsidian';
+import { ConfirmationModal, Notice, Platform, Plugin, requestUrl, TAbstractFile } from 'obsidian';
 import {
 	ConflictRecord,
 	ConnectionSettings,
@@ -17,7 +17,6 @@ import { createObsidianVault } from './vault/ObsidianVault';
 import { isInSyncScope } from './vault/hiddenPaths';
 import { SyncEngine } from './sync/SyncEngine';
 import { SyncScheduler, SyncTriggerSource } from './sync/SyncScheduler';
-import { ConfirmSyncModal } from './sync/ConfirmSyncModal';
 import { ConflictResolutionChoice, SyncConflictModal } from './sync/SyncConflictModal';
 import { normalizePath } from './utils/paths';
 
@@ -245,22 +244,21 @@ export default class S3SyncPlugin extends Plugin {
 		}
 	}
 
-	async saveSettings(): Promise<void> {
+	/** Applies and persists `this.settings`; returns false when a running sync forces a revert. */
+	async saveSettings(): Promise<boolean> {
 		if (this.syncEngine?.isInProgress()) {
 			await this.loadSettings();
 			new Notice('Cannot change settings while a sync is in progress.');
-			return;
+			return false;
 		}
 
 		this.s3Provider?.updateSettings(this.settings);
 		this.syncEngine?.updateSettings(this.settings);
 		this.syncScheduler?.updateSettings(this.settings);
 		await this.saveData(this.settings);
-	}
-
-	onSettingsChanged(): void {
 		this.updateStatusBarFromSettings();
 		this.restartSyncServices();
+		return true;
 	}
 
 	private dismissProgressNotice(): void {
@@ -315,9 +313,17 @@ export default class S3SyncPlugin extends Plugin {
 		}
 
 		if (result.exceededChangeLimit) {
-			new ConfirmSyncModal(this.app, result.errors[0]?.message ?? '', () => {
-				void this.triggerSyncWithNotices(source, { ignoreChangeLimit: true });
-			}).open();
+			new ConfirmationModal(this.app)
+				.setTitle('Sync paused')
+				.setContent(result.errors[0]?.message ?? '')
+				.addButton((button) => button
+					.setButtonText('Sync anyway')
+					.setDestructive()
+					.onClick(() => {
+						void this.triggerSyncWithNotices(source, { ignoreChangeLimit: true });
+					}))
+				.addCancelButton()
+				.open();
 			return;
 		}
 
@@ -458,7 +464,6 @@ export default class S3SyncPlugin extends Plugin {
 		this.app.secretStorage.setSecret(SECRET_ACCESS_KEY_SECRET, secretAccessKey);
 		Object.assign(this.settings, destination);
 		await this.saveSettings();
-		this.onSettingsChanged();
 	}
 
 	getConnection(): ConnectionSettings {

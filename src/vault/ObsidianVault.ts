@@ -132,7 +132,9 @@ export function createObsidianVault(app: App, pluginId = 's3-sync'): VaultLike {
 				await adapter.trashLocal(file.path);
 				return;
 			}
-			await app.fileManager.trashFile(asTFile(file));
+			if (!(await app.fileManager.trashFile(asTFile(file)))) {
+				throw new Error(`Could not move ${file.path} to the trash.`);
+			}
 		},
 
 		readPluginFile: async (relativePath: string): Promise<string | null> => {

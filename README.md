@@ -1,6 +1,6 @@
 # S3 Sync
 
-Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies. Requires Obsidian 1.11.5 or later.
+Minimal AWS S3 sync plugin for Obsidian with zero runtime dependencies. Requires Obsidian 1.15.1 or later.
 
 - **AWS S3 only** — no R2, RustFS, WebDAV, Dropbox, OneDrive, or other providers
 - **Sync only** — no snapshot backup system

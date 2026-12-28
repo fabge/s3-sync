@@ -1,17 +1,9 @@
-import {
-	App,
-	ButtonComponent,
-	Notice,
-	PluginSettingTab,
-	Setting,
-	TextAreaComponent,
-	TextComponent,
-} from 'obsidian';
+import { App, ButtonComponent, Notice, PluginSettingTab, SettingDefinitionItem } from 'obsidian';
 import type S3SyncPlugin from './main';
-import { ConnectionSettings, SyncIntervalMinutes } from './types';
+import { ConnectionSettings, S3SyncSettings } from './types';
 import { validateHiddenPatterns } from './vault/hiddenPaths';
 
-const SYNC_INTERVAL_NAMES: Record<SyncIntervalMinutes, string> = {
+const SYNC_INTERVAL_OPTIONS: Record<string, string> = {
 	1: '1 minute',
 	2: '2 minutes',
 	5: '5 minutes',
@@ -20,334 +12,237 @@ const SYNC_INTERVAL_NAMES: Record<SyncIntervalMinutes, string> = {
 	30: '30 minutes',
 };
 
+const CONNECTION_KEYS = new Set(['region', 'bucket', 'prefix', 'accessKeyId', 'secretAccessKey']);
+const KEYCHAIN_DESC = "Stored in Obsidian's Keychain on this device";
+
+function isConnectionKey(key: string): key is keyof ConnectionSettings {
+	return CONNECTION_KEYS.has(key);
+}
+
 function sameConnection(a: ConnectionSettings, b: ConnectionSettings): boolean {
 	return (Object.keys(a) as (keyof ConnectionSettings)[]).every((key) => a[key] === b[key]);
 }
 
+function toLines(text: string): string[] {
+	return text.split('\n').map((line) => line.trim()).filter((line) => line.length > 0);
+}
+
 export class S3SyncSettingTab extends PluginSettingTab {
-	private pendingFlushers: (() => Promise<void>)[] = [];
 	/** Connection edits stay here until saved, so sync never runs against a half-edited destination. */
-	private connectionDraft: ConnectionSettings | null = null;
+	private draft: ConnectionSettings | null = null;
+	private connectionActions: ButtonComponent[] = [];
 
 	constructor(app: App, private plugin: S3SyncPlugin) {
 		super(app, plugin);
 	}
 
-	/** Flush any focused text fields before closing so edits aren't lost. */
 	hide(): void {
-		void this.flushPendingFields().catch((error: unknown) => {
-			console.error('[S3 Sync] Could not save settings:', error);
-			new Notice('Could not save settings.');
-		});
-		this.connectionDraft = null;
+		this.draft = null;
 		super.hide();
 	}
 
-	private async flushPendingFields(): Promise<void> {
-		const flushers = this.pendingFlushers;
-		for (const flush of flushers) {
-			await flush();
-		}
+	private get connection(): ConnectionSettings {
+		return (this.draft ??= this.plugin.getConnection());
 	}
 
-	private registerBlurSave(
-		component: TextComponent | TextAreaComponent,
-		apply: () => Promise<void>,
-	): void {
-		const run = async (): Promise<void> => {
-			try {
-				await apply();
-			} catch (error) {
-				console.error('[S3 Sync] Could not save setting:', error);
-				new Notice('Could not save settings.');
-			}
-		};
-		component.inputEl.addEventListener('blur', () => {
-			void run();
-		});
-		this.pendingFlushers.push(run);
+	private refreshConnectionActions(): void {
+		const dirty = !sameConnection(this.connection, this.plugin.getConnection());
+		for (const button of this.connectionActions) button.setDisabled(!dirty);
 	}
 
-	private async applyHiddenPaths(text: TextAreaComponent): Promise<void> {
-		const requested = text
-			.getValue()
-			.split('\n')
-			.map((pattern) => pattern.trim())
-			.filter((pattern) => pattern.length > 0);
-		const { accepted, rejected } = validateHiddenPatterns(requested, this.app.vault.configDir);
-		const unchanged = rejected.length === 0
-			&& accepted.length === this.plugin.settings.includeHiddenPaths.length
-			&& accepted.every((pattern, index) => pattern === this.plugin.settings.includeHiddenPaths[index]);
-		if (unchanged) return;
-
-		if (rejected.length > 0) {
-			new Notice(
-				'Ignored hidden path patterns:\n'
-				+ rejected.map((failure) => `${failure.pattern} — ${failure.reason}`).join('\n'),
-			);
-		}
-
-		// Rewritten so the field shows what is actually stored; otherwise a
-		// rejected line stays on screen looking as though it took effect.
-		text.setValue(accepted.join('\n'));
-		this.plugin.settings.includeHiddenPaths = accepted;
-		await this.plugin.saveSettings();
-		this.plugin.onSettingsChanged();
+	getControlValue(key: string): unknown {
+		if (isConnectionKey(key)) return this.connection[key];
+		const settings = this.plugin.settings;
+		if (key === 'syncIntervalMinutes') return String(settings.syncIntervalMinutes);
+		if (key === 'excludePatterns' || key === 'includeHiddenPaths') return settings[key].join('\n');
+		return settings[key as keyof S3SyncSettings];
 	}
 
-	display(): void {
-		const { containerEl } = this;
-		containerEl.empty();
-		this.pendingFlushers = [];
-
-		this.renderConnectionSection(containerEl);
-		this.renderSyncSection(containerEl);
-		this.renderAdvancedSection(containerEl);
-	}
-
-	private renderConnectionSection(containerEl: HTMLElement): void {
-		new Setting(containerEl).setName('Connection').setHeading();
-
-		this.connectionDraft ??= this.plugin.getConnection();
-		const draft = this.connectionDraft;
-		const actions: ButtonComponent[] = [];
-		const refreshActions = (): void => {
-			const dirty = !sameConnection(draft, this.plugin.getConnection());
-			for (const button of actions) button.setDisabled(!dirty);
-		};
-		const bindText = (text: TextComponent, key: keyof ConnectionSettings): void => {
-			text.setValue(draft[key]);
-			text.onChange((value) => {
-				draft[key] = value.trim();
-				refreshActions();
-			});
-		};
-
-		new Setting(containerEl)
-			.setName('Region')
-			.setDesc('Region of the bucket, for example eu-central-1')
-			.addText((text) => {
-				text.setPlaceholder('eu-central-1');
-				bindText(text, 'region');
-			});
-
-		new Setting(containerEl)
-			.setName('Bucket')
-			.setDesc('Name of your S3 bucket')
-			.addText((text) => {
-				text.setPlaceholder('bucket-name');
-				bindText(text, 'bucket');
-			});
-
-		new Setting(containerEl)
-			.setName('Prefix')
-			.setDesc('Optional folder prefix inside the bucket (leave empty for bucket root)')
-			.addText((text) => {
-				text.setPlaceholder('notes/');
-				bindText(text, 'prefix');
-			});
-
-		new Setting(containerEl)
-			.setName('Access key ID')
-			.setDesc('Stored in Obsidian\'s Keychain on this device')
-			.addText((text) => {
-				bindText(text, 'accessKeyId');
-			});
-
-		new Setting(containerEl)
-			.setName('Secret access key')
-			.setDesc('Stored in Obsidian\'s Keychain on this device')
-			.addText((text) => {
-				text.inputEl.type = 'password';
-				bindText(text, 'secretAccessKey');
-			});
-
-		new Setting(containerEl)
-			.setName('Test connection')
-			.setDesc('Verify bucket access with the connection shown above, saved or not')
-			.addButton((button) => {
-				button.setButtonText('Test connection');
-				button.onClick(async () => {
-					try {
-						new Notice(await this.plugin.testConnection({ ...draft }));
-					} catch (error) {
-						new Notice(error instanceof Error ? error.message : 'Connection failed');
-					}
-				});
-			});
-
-		new Setting(containerEl)
-			.setName('Save connection')
-			.setDesc('Sync keeps using the saved connection until you save. Leaving settings discards unsaved changes.')
-			.addButton((button) => {
-				actions.push(button);
-				button.setButtonText('Discard');
-				button.onClick(() => {
-					this.connectionDraft = null;
-					this.display();
-				});
-			})
-			.addButton((button) => {
-				actions.push(button);
-				button.setCta();
-				button.setButtonText('Save connection');
-				button.onClick(async () => {
-					try {
-						await this.plugin.saveConnection({ ...draft });
-						refreshActions();
-						new Notice('Connection saved.');
-					} catch (error) {
-						new Notice(error instanceof Error ? error.message : 'Could not save the connection.');
-					}
-				});
-			});
-
-		refreshActions();
-	}
-
-	private renderSyncSection(containerEl: HTMLElement): void {
-		new Setting(containerEl).setName('Sync').setHeading();
-
-		new Setting(containerEl)
-			.setName('Enable sync')
-			.setDesc('Enable bi-directional vault synchronization')
-			.addToggle((toggle) => {
-				toggle.setValue(this.plugin.settings.syncEnabled);
-				toggle.onChange(async (value) => {
-					await this.flushPendingFields();
-					this.plugin.settings.syncEnabled = value;
-					await this.plugin.saveSettings();
-					this.plugin.onSettingsChanged();
-					this.display();
-				});
-			});
-
-		if (!this.plugin.settings.syncEnabled) {
+	async setControlValue(key: string, value: unknown): Promise<void> {
+		if (isConnectionKey(key)) {
+			this.connection[key] = (value as string).trim();
+			this.refreshConnectionActions();
 			return;
 		}
-
-		new Setting(containerEl)
-			.setName('Auto-sync')
-			.setDesc('Automatically sync after edits, when returning to Obsidian, and at regular intervals')
-			.addToggle((toggle) => {
-				toggle.setValue(this.plugin.settings.autoSyncEnabled);
-				toggle.onChange(async (value) => {
-					await this.flushPendingFields();
-					this.plugin.settings.autoSyncEnabled = value;
-					await this.plugin.saveSettings();
-					this.plugin.onSettingsChanged();
-					this.display();
-				});
-			});
-
-		if (this.plugin.settings.autoSyncEnabled) {
-			new Setting(containerEl)
-				.setName('Sync interval')
-				.setDesc('How often to automatically sync')
-				.addDropdown((dropdown) => {
-					for (const [value, name] of Object.entries(SYNC_INTERVAL_NAMES)) {
-						dropdown.addOption(value, name);
-					}
-					dropdown.setValue(String(this.plugin.settings.syncIntervalMinutes));
-					dropdown.onChange(async (value) => {
-						this.plugin.settings.syncIntervalMinutes = Number.parseInt(
-							value,
-							10,
-						) as SyncIntervalMinutes;
-						await this.plugin.saveSettings();
-						this.plugin.onSettingsChanged();
-					});
-				});
-		}
-
-		new Setting(containerEl)
-			.setName('Sync on startup')
-			.setDesc('Run one sync after the vault has finished loading')
-			.addToggle((toggle) => {
-				toggle.setValue(this.plugin.settings.syncOnStartup);
-				toggle.onChange(async (value) => {
-					this.plugin.settings.syncOnStartup = value;
-					await this.plugin.saveSettings();
-				});
-			});
+		const parsed = key === 'syncIntervalMinutes'
+			? Number(value)
+			: key === 'excludePatterns'
+				? toLines(value as string)
+				: key === 'includeHiddenPaths'
+					? validateHiddenPatterns(toLines(value as string), this.app.vault.configDir).accepted
+					: value;
+		Object.assign(this.plugin.settings, { [key]: parsed });
+		// A refused save restores the stored settings, so re-render to show them.
+		if (!(await this.plugin.saveSettings())) this.update();
 	}
 
-	private renderAdvancedSection(containerEl: HTMLElement): void {
-		new Setting(containerEl).setName('Advanced').setHeading();
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		const syncEnabled = (): boolean => this.plugin.settings.syncEnabled;
 
-		new Setting(containerEl)
-			.setName('Abort if changed files exceed threshold')
-			.setDesc(
-				'Pauses sync when at least 5 already-synced files, and more than this percentage of them, would change. The first sync to a destination is exempt. Use 100 to disable the protection.',
-			)
-			.addText((text) => {
-				text.setPlaceholder('50');
-				text.setValue(String(this.plugin.settings.protectModifyPercentage));
-				this.registerBlurSave(text, async () => {
-					const parsed = Number.parseFloat(text.getValue());
-					if (Number.isNaN(parsed)) {
-						text.setValue(String(this.plugin.settings.protectModifyPercentage));
-						return;
-					}
-					const clamped = Math.max(0, Math.min(100, parsed));
-					text.setValue(String(clamped));
-					if (clamped === this.plugin.settings.protectModifyPercentage) return;
-					this.plugin.settings.protectModifyPercentage = clamped;
-					await this.plugin.saveSettings();
-				});
-			});
-
-		new Setting(containerEl)
-			.setName('Exclude patterns')
-			.setDesc('One glob pattern per line')
-			.addTextArea((text) => {
-				text.setPlaceholder('**/workspace*\n.trash/**');
-				text.setValue(this.plugin.settings.excludePatterns.join('\n'));
-				text.inputEl.rows = 6;
-				this.registerBlurSave(text, async () => {
-					const next = text
-						.getValue()
-						.split('\n')
-						.map((p) => p.trim())
-						.filter((p) => p.length > 0);
-					const unchanged = next.length === this.plugin.settings.excludePatterns.length
-						&& next.every((pattern, index) => pattern === this.plugin.settings.excludePatterns[index]);
-					if (unchanged) return;
-					this.plugin.settings.excludePatterns = next;
-					await this.plugin.saveSettings();
-					this.plugin.onSettingsChanged();
-				});
-			});
-
-		new Setting(containerEl)
-			.setName('Sync hidden folders')
-			.setDesc(
-				'One glob per line, each starting with a dot-prefixed folder (for example .claude/**). '
-				+ 'Obsidian hides these from its vault index, so they sync as plain files and never '
-				+ 'appear as notes. .git, .trash and the Obsidian config folder can never be added.',
-			)
-			.addTextArea((text) => {
-				text.setPlaceholder('.claude/**\n.codex/**');
-				text.setValue(this.plugin.settings.includeHiddenPaths.join('\n'));
-				text.inputEl.rows = 4;
-				this.registerBlurSave(text, () => this.applyHiddenPaths(text));
-			});
-
-		new Setting(containerEl)
-			.setName('Reset sync journal')
-			.setDesc('Clears remembered sync baselines for the current bucket and region. Use this after intentionally switching destinations.')
-			.addButton((button) => {
-				button.setWarning();
-				button.setButtonText('Reset sync journal');
-				button.onClick(async () => {
-					await this.flushPendingFields();
-					try {
-						await this.plugin.resetSyncJournal();
-						new Notice('Sync journal reset for the current destination.');
-					} catch (error) {
-						new Notice(error instanceof Error ? error.message : 'Failed to reset sync journal');
-					}
-				});
-			});
+		return [
+			{
+				type: 'group',
+				heading: 'Connection',
+				items: [
+					{
+						name: 'Region',
+						desc: 'Region of the bucket, for example eu-central-1',
+						control: { type: 'text', key: 'region', placeholder: 'eu-central-1' },
+					},
+					{
+						name: 'Bucket',
+						desc: 'Name of your S3 bucket',
+						control: { type: 'text', key: 'bucket', placeholder: 'bucket-name' },
+					},
+					{
+						name: 'Prefix',
+						desc: 'Optional folder prefix inside the bucket (leave empty for bucket root)',
+						control: { type: 'text', key: 'prefix', placeholder: 'notes/' },
+					},
+					{
+						name: 'Access key ID',
+						desc: KEYCHAIN_DESC,
+						control: { type: 'text', key: 'accessKeyId' },
+					},
+					{
+						name: 'Secret access key',
+						desc: KEYCHAIN_DESC,
+						render: (setting) => {
+							setting.addText((text) => {
+								text.inputEl.type = 'password';
+								text.setValue(this.connection.secretAccessKey);
+								text.onChange((value) => this.setControlValue('secretAccessKey', value));
+							});
+						},
+					},
+					{
+						name: 'Test connection',
+						desc: 'Verify bucket access with the connection shown above, saved or not',
+						render: (setting) => {
+							setting.addButton((button) => button
+								.setButtonText('Test connection')
+								.onClick(async () => {
+									try {
+										new Notice(await this.plugin.testConnection({ ...this.connection }));
+									} catch (error) {
+										new Notice(error instanceof Error ? error.message : 'Connection failed');
+									}
+								}));
+						},
+					},
+					{
+						name: 'Save connection',
+						desc: 'Sync keeps using the saved connection until you save. Leaving settings discards unsaved changes.',
+						render: (setting) => {
+							this.connectionActions = [];
+							setting
+								.addButton((button) => {
+									this.connectionActions.push(button);
+									button.setButtonText('Discard').onClick(() => {
+										this.draft = null;
+										this.update();
+									});
+								})
+								.addButton((button) => {
+									this.connectionActions.push(button);
+									button.setCta().setButtonText('Save connection').onClick(async () => {
+										try {
+											await this.plugin.saveConnection({ ...this.connection });
+											this.refreshConnectionActions();
+											new Notice('Connection saved.');
+										} catch (error) {
+											new Notice(error instanceof Error ? error.message : 'Could not save the connection.');
+										}
+									});
+								});
+							this.refreshConnectionActions();
+						},
+					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'Sync',
+				items: [
+					{
+						name: 'Enable sync',
+						desc: 'Enable bi-directional vault synchronization',
+						control: { type: 'toggle', key: 'syncEnabled' },
+					},
+					{
+						name: 'Auto-sync',
+						desc: 'Automatically sync after edits, when returning to Obsidian, and at regular intervals',
+						visible: syncEnabled,
+						control: { type: 'toggle', key: 'autoSyncEnabled' },
+					},
+					{
+						name: 'Sync interval',
+						desc: 'How often to automatically sync',
+						visible: () => syncEnabled() && this.plugin.settings.autoSyncEnabled,
+						control: { type: 'dropdown', key: 'syncIntervalMinutes', options: SYNC_INTERVAL_OPTIONS },
+					},
+					{
+						name: 'Sync on startup',
+						desc: 'Run one sync after the vault has finished loading',
+						visible: syncEnabled,
+						control: { type: 'toggle', key: 'syncOnStartup' },
+					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'Advanced',
+				items: [
+					{
+						name: 'Abort if changed files exceed threshold',
+						desc: 'Pauses sync when at least 5 already-synced files, and more than this percentage of them, would change. The first sync to a destination is exempt. Use 100 to disable the protection.',
+						control: {
+							type: 'number',
+							key: 'protectModifyPercentage',
+							min: 0,
+							max: 100,
+							validate: (value) => (value < 0 || value > 100 ? 'Enter a percentage from 0 to 100.' : undefined),
+						},
+					},
+					{
+						name: 'Exclude patterns',
+						desc: 'One glob pattern per line',
+						control: { type: 'textarea', key: 'excludePatterns', rows: 6, placeholder: '**/workspace*\n.trash/**' },
+					},
+					{
+						name: 'Sync hidden folders',
+						desc: 'One glob per line, each starting with a dot-prefixed folder (for example .claude/**). '
+							+ 'Obsidian hides these from its vault index, so they sync as plain files and never '
+							+ 'appear as notes. .git, .trash and the Obsidian config folder can never be added.',
+						control: {
+							type: 'textarea',
+							key: 'includeHiddenPaths',
+							rows: 4,
+							placeholder: '.claude/**\n.codex/**',
+							validate: (value) => validateHiddenPatterns(toLines(value), this.app.vault.configDir)
+								.rejected.map(({ pattern, reason }) => `${pattern}: ${reason}`)
+								.join('\n'),
+						},
+					},
+					{
+						name: 'Reset sync journal',
+						desc: 'Clears remembered sync baselines for the current bucket and region. Use this after intentionally switching destinations.',
+						render: (setting) => {
+							setting.addButton((button) => button
+								.setDestructive()
+								.setButtonText('Reset sync journal')
+								.onClick(async () => {
+									try {
+										await this.plugin.resetSyncJournal();
+										new Notice('Sync journal reset for the current destination.');
+									} catch (error) {
+										new Notice(error instanceof Error ? error.message : 'Failed to reset sync journal');
+									}
+								}));
+						},
+					},
+				],
+			},
+		];
 	}
 }

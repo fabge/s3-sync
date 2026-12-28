@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { App, ButtonComponent, Setting, TextComponent } from './__mocks__/obsidian';
+import { describe, expect, it, vi } from 'vitest';
+import type { SettingDefinitionItem, SettingDefinitionRender } from 'obsidian';
 import type S3SyncPlugin from '../src/main';
 import { S3SyncSettingTab } from '../src/settings';
 import { ConnectionSettings, DEFAULT_SETTINGS } from '../src/types';
+import { App, ButtonComponent, PluginSettingTab, Setting, TextComponent } from './__mocks__/obsidian';
 
 function createTab() {
 	let saved: ConnectionSettings = {
@@ -13,61 +14,104 @@ function createTab() {
 		secretAccessKey: 'saved-secret',
 	};
 	const plugin = {
-		settings: DEFAULT_SETTINGS,
+		settings: { ...DEFAULT_SETTINGS },
 		getConnection: () => ({ ...saved }),
 		saveConnection: vi.fn(async (connection: ConnectionSettings) => {
 			saved = connection;
 		}),
 		testConnection: vi.fn(async () => 'Connected'),
+		saveSettings: vi.fn(async () => true),
 	};
 	const tab = new S3SyncSettingTab(new App() as never, plugin as unknown as S3SyncPlugin);
-	tab.display();
-	return { tab, plugin, saved: () => saved };
+	return { tab, plugin, saved: () => saved, updates: () => (tab as unknown as PluginSettingTab).updates };
 }
 
-const text = (name: string): TextComponent => Setting.named(name).components[0] as TextComponent;
-const button = (name: string, index: number): ButtonComponent =>
-	Setting.named(name).components[index] as ButtonComponent;
+function definition(tab: S3SyncSettingTab, name: string): SettingDefinitionItem {
+	const items = tab.getSettingDefinitions().flatMap((item) => ('items' in item && item.items ? item.items : [item]));
+	const found = items.find((item) => 'name' in item && item.name === name);
+	if (!found) throw new Error(`No setting named "${name}"`);
+	return found;
+}
+
+/** Renders an imperative row and returns its components. */
+function render(tab: S3SyncSettingTab, name: string): unknown[] {
+	const setting = new Setting({} as HTMLElement);
+	(definition(tab, name) as SettingDefinitionRender).render(setting as never, {} as never);
+	return setting.components;
+}
 
 describe('S3SyncSettingTab connection', () => {
-	beforeEach(() => {
-		Setting.rendered = [];
-	});
-
 	it('keeps edits out of the active connection until saved', async () => {
-		const { plugin, saved } = createTab();
-		const save = button('Save connection', 1);
-		expect(save.disabled).toBe(true);
+		const { tab, plugin, saved } = createTab();
+		const [, save] = render(tab, 'Save connection') as ButtonComponent[];
+		expect(save?.disabled).toBe(true);
 
-		await text('Bucket').change(' new-bucket ');
-		await text('Access key ID').change('new-id');
+		await tab.setControlValue('bucket', ' new-bucket ');
+		const [secret] = render(tab, 'Secret access key') as TextComponent[];
+		await secret?.change('new-secret');
 
+		expect(tab.getControlValue('bucket')).toBe('new-bucket');
 		expect(saved().bucket).toBe('saved-bucket');
-		expect(save.disabled).toBe(false);
+		expect(save?.disabled).toBe(false);
 
-		await button('Test connection', 0).click();
+		const [test] = render(tab, 'Test connection') as ButtonComponent[];
+		await test?.click();
 		expect(plugin.testConnection).toHaveBeenCalledWith(
-			expect.objectContaining({ bucket: 'new-bucket', accessKeyId: 'new-id' }),
+			expect.objectContaining({ bucket: 'new-bucket', secretAccessKey: 'new-secret' }),
 		);
 		expect(saved().bucket).toBe('saved-bucket');
 
-		await save.click();
-		expect(plugin.saveConnection).toHaveBeenCalledWith(
-			expect.objectContaining({ bucket: 'new-bucket', accessKeyId: 'new-id', secretAccessKey: 'saved-secret' }),
-		);
-		expect(save.disabled).toBe(true);
+		await save?.click();
+		expect(saved()).toEqual(expect.objectContaining({ bucket: 'new-bucket', accessKeyId: 'saved-id', secretAccessKey: 'new-secret' }));
+		expect(save?.disabled).toBe(true);
 	});
 
 	it('drops unsaved edits on discard and when settings close', async () => {
-		const { tab } = createTab();
+		const { tab, updates } = createTab();
 
-		await text('Bucket').change('draft-bucket');
-		await button('Save connection', 0).click();
-		expect(text('Bucket').getValue()).toBe('saved-bucket');
+		await tab.setControlValue('bucket', 'draft-bucket');
+		const [discard] = render(tab, 'Save connection') as ButtonComponent[];
+		await discard?.click();
+		expect(tab.getControlValue('bucket')).toBe('saved-bucket');
+		expect(updates()).toBe(1);
 
-		await text('Bucket').change('draft-bucket');
+		await tab.setControlValue('bucket', 'draft-bucket');
 		tab.hide();
-		tab.display();
-		expect(text('Bucket').getValue()).toBe('saved-bucket');
+		expect(tab.getControlValue('bucket')).toBe('saved-bucket');
+	});
+});
+
+describe('S3SyncSettingTab settings', () => {
+	it('stores line lists and the interval in their persisted shapes', async () => {
+		const { tab, plugin } = createTab();
+
+		await tab.setControlValue('excludePatterns', 'tmp/**\n\n  drafts/** ');
+		await tab.setControlValue('includeHiddenPaths', '.claude/**/');
+		await tab.setControlValue('syncIntervalMinutes', '10');
+
+		expect(plugin.settings.excludePatterns).toEqual(['tmp/**', 'drafts/**']);
+		expect(plugin.settings.includeHiddenPaths).toEqual(['.claude/**']);
+		expect(plugin.settings.syncIntervalMinutes).toBe(10);
+		expect(tab.getControlValue('excludePatterns')).toBe('tmp/**\ndrafts/**');
+		expect(tab.getControlValue('syncIntervalMinutes')).toBe('10');
+		expect(plugin.saveSettings).toHaveBeenCalledTimes(3);
+	});
+
+	it('rejects hidden folder patterns that can never sync', async () => {
+		const { tab } = createTab();
+		const hidden = definition(tab, 'Sync hidden folders');
+		const validate = 'control' in hidden && hidden.control?.type === 'textarea' ? hidden.control.validate : undefined;
+
+		expect(await validate?.('.claude/**')).toBe('');
+		expect(await validate?.('.obsidian/**')).toMatch(/^\.obsidian\/\*\*: /);
+	});
+
+	it('re-renders when a running sync refuses the change', async () => {
+		const { tab, plugin, updates } = createTab();
+		plugin.saveSettings.mockResolvedValueOnce(false);
+
+		await tab.setControlValue('syncOnStartup', true);
+
+		expect(updates()).toBe(1);
 	});
 });
