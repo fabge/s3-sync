@@ -151,7 +151,6 @@ export class S3SyncSettingTab extends PluginSettingTab {
 			.setName('Access key ID')
 			.setDesc('Stored in Obsidian\'s Keychain on this device')
 			.addText((text) => {
-				text.inputEl.type = 'password';
 				bindText(text, 'accessKeyId');
 			});
 
